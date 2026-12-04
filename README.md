@@ -1,32 +1,33 @@
 # LFM2.5 Local Coding Agent Workspace (Fedora + AMD Radeon 780M Vulkan)
 
-Production-ready local AI coding agent workspace tuned for an **AMD Ryzen 7 250 + Radeon 780M (`gfx1103`)** APU with **16 GB RAM (~13.7 GB usable)** running `LiquidAI/LFM2.5-24B-A2B-GGUF:QAD-Q2_K_L` via upstream `llama.cpp` (Vulkan RADV) and **Python LangChain 1.x**.
+Local AI coding agent workspace tuned for an **AMD Ryzen 7 250 + Radeon 780M (`gfx1103`)** APU with **16 GB RAM (~13.7 GB usable, single-channel 1×16 GiB DDR5-5600)** running `LiquidAI/LFM2.5-24B-A2B-GGUF:QAD-Q2_K_L` via upstream `llama.cpp` (Vulkan RADV) and **Python LangChain 1.5**.
 
-## Memory & Runtime Targets
+## Hardware & Engine Stack
 
 - **Model:** `LFM2.5-24B-A2B-QAD-Q2_K_L.gguf` (~8.9–9.54 GB)
-- **Context & KV Cache:** `-c 32768 -ctk q8_0 -ctv q8_0` (~10.5–11.0 GB total footprint, zero swap)
-- **Kernel GTT Cap:** `ttm.pages_limit=2883584` (11 GiB)
+- **Inference Engine:** Upstream `llama.cpp` (`llama-server`) built with `-DGGML_VULKAN=ON -DGGML_NATIVE=ON -DLLAMA_OPENSSL=ON` (`41/41` layers offloaded to `Vulkan0`)
+- **Context & KV Cache:** `-c 32768 -ctk q8_0 -ctv q8_0 --no-reasoning-preserve --cache-reuse 256 --spec-type ngram-mod` (~10.5–11.0 GB total RAM, zero swap)
+- **Kernel & Power Tuning:** `ttm.pages_limit=2883584` (11 GiB GTT cap), Fedora `tuned-adm` `throughput-performance` profile
 - **Sampling & Tool Calling:** `temperature=0.1`, `top_k=50`, `repeat_penalty=1.05`, `--jinja`
+- **Single-Channel DDR5-5600 Baseline:** ~460–468 tok/s prompt eval, ~21–23 tok/s decode (up to ~32 tok/s on `ngram-mod` bursts)
 
 ## 1. Fedora GPU & Package Setup
 
-Run the GPU setup script once (requires `sudo`):
+Run once (requires `sudo`):
 
 ```bash
 ./scripts/setup_fedora_gpu.sh
 ```
 
-This checks `/sys/module/ttm/parameters/pages_limit` and, if not `2883584`, adds `ttm.pages_limit=2883584` via `grubby`, installs the Fedora Vulkan/build dependencies, and verifies `vulkaninfo --summary` detects `AMD Radeon 780M` / `RADV PHOENIX`.
+This checks `/sys/module/ttm/parameters/pages_limit` and, if not `2883584`, adds `ttm.pages_limit=2883584` via `grubby`, installs Fedora Vulkan/build packages, and verifies `vulkaninfo --summary` detects `AMD Radeon 780M` / `RADV PHOENIX`. Also ensure `ripgrep` (`rg`) and `nodejs` (`npx` for filesystem MCP) are installed if not already present.
 
-If `ttm.pages_limit` was updated, **reboot Fedora** before starting `llama-server`, then verify kernel GTT allocation:
+If `ttm.pages_limit` was updated, **reboot Fedora** before starting `llama-server`, then verify:
 
 ```bash
 cat /sys/module/ttm/parameters/pages_limit
 sudo dmesg | grep "amdgpu.*memory"
+tuned-adm active
 ```
-
-Expected `pages_limit`: `2883584`.
 
 ## 2. Build Upstream `llama.cpp` (Vulkan RADV)
 
@@ -34,7 +35,7 @@ Expected `pages_limit`: `2883584`.
 ./scripts/build_llama_cpp.sh
 ```
 
-This clones/updates `vendor/llama.cpp`, builds `llama-server`, `llama-bench`, and `llama-cli` with `-DGGML_VULKAN=ON -DGGML_NATIVE=ON -DLLAMA_OPENSSL=ON`, and verifies `Vulkan0` via `llama-cli --list-devices`.
+Clones/updates `vendor/llama.cpp`, builds `llama-server`, `llama-bench`, and `llama-cli`, and verifies `Vulkan0`.
 
 ## 3. Python Environment
 
@@ -43,50 +44,83 @@ uv venv .venv --python 3.12
 uv pip install --python .venv/bin/python -e .
 ```
 
-## 4. Start the Inference Server
+## 4. Inference Server (`systemd` On-Demand or Direct)
+
+The unit file [systemd/lfm-llama-server.service](systemd/lfm-llama-server.service) is installed to `~/.config/systemd/user/lfm-llama-server.service` **disabled at boot** so ~10.5 GB of RAM is not reserved until needed:
+
+```bash
+systemctl --user start lfm-llama-server.service
+systemctl --user status lfm-llama-server.service
+journalctl --user -u lfm-llama-server.service -f
+systemctl --user stop lfm-llama-server.service
+```
+
+To run interactively without `systemd`:
 
 ```bash
 ./scripts/start_server.sh
 ```
 
-By default, `start_server.sh` uses `~/Downloads/LFM2.5-24B-A2B-QAD-Q2_K_L.gguf` if present (override with `LFM_MODEL_PATH=/path/to/model.gguf`) and otherwise pulls `-hf LiquidAI/LFM2.5-24B-A2B-GGUF:QAD-Q2_K_L`. It serves an OpenAI-compatible endpoint on `http://127.0.0.1:8080/v1`.
+`start_server.sh` uses `~/Downloads/LFM2.5-24B-A2B-QAD-Q2_K_L.gguf` if present (override with `LFM_MODEL_PATH` / `LFM_GGUF_PATH`) and falls back to `-hf LiquidAI/LFM2.5-24B-A2B-GGUF:QAD-Q2_K_L`.
 
-## 5. Run the Coding Agent
+## 5. Run the Coding Agent (Global `lfm-agent` CLI)
 
-In a second terminal:
+Install the editable console scripts and symlink them into `~/.local/bin`:
 
 ```bash
-.venv/bin/python -m agent.main
+uv pip install --python .venv/bin/python --no-deps -e .
+mkdir -p ~/.local/bin
+ln -sf /home/chetan/lfm-coding-agent/.venv/bin/lfm-agent ~/.local/bin/lfm-agent
+ln -sf /home/chetan/lfm-coding-agent/.venv/bin/lfm-benchmark ~/.local/bin/lfm-benchmark
 ```
 
-CLI commands inside the agent:
-- `/reset` — start a fresh conversation `thread_id`
+Run from any directory (Git root is auto-detected from the current working directory; outside Git repos, `git` MCP is skipped cleanly and `filesystem` + built-in tools stay active):
+
+```bash
+lfm-agent
+lfm-agent -c
+lfm-agent -w /path/to/repo
+```
+
+### CLI Flags
+- `-w`, `--workspace DIR` — workspace root directory (default: auto-detect Git root via `git rev-parse --show-toplevel`, falling back to cwd)
+- `-t`, `--thread ID` — open or resume a specific SQLite thread ID
+- `-c`, `--continue` — resume the most recently saved thread from the workspace's SQLite database
+- `--db PATH` — override the `AsyncSqliteSaver` database path (default: `$XDG_STATE_HOME/lfm-agent/repos/<slug>-<sha256[:10]>/checkpoints.sqlite`, usually under `~/.local/state/lfm-agent/repos/`, or `LFM_CHECKPOINT_DB`)
+- `--mcp SERVERS` — comma-separated MCP servers (`git,filesystem` by default; `none` to disable)
+- `--mcp-config PATH` — path to a custom `mcpServers` JSON file
+- `--mcp-full` — expose all filesystem MCP tools instead of the default compact MCP mode (compact mode omits overlapping filesystem tools to save ~1K prompt tokens and keep routing on built-in `read_file`/`edit_file`/`write_file`)
+
+### REPL Commands
+- `/compact [focus]` — manually summarize older messages and rewrite the SQLite checkpoint
+- `/context` — inspect approximate token count vs. the `32,768` window and thresholds
+- `/tools` — list active built-in and MCP tools with HITL gate status
+- `/threads` — list saved SQLite threads
+- `/resume ID` — switch active SQLite thread mid-session
+- `/delete ID` — delete a saved thread from SQLite
+- `/reset` — start a fresh thread
 - `/exit` — quit the CLI
 
-## 6. Benchmark with `llama-bench`
+## 6. Safety, HITL Approval & 32K Context Guard
 
-Verify prompt processing and generation throughput on the Radeon 780M:
+- **HITL Approval (`HumanInTheLoopMiddleware`):** In default compact MCP mode, **11 mutating tools** require interactive approval (`edit_file`, `write_file`, `run_shell`, `filesystem_create_directory`, `filesystem_move_file`, `git_add`, `git_checkout`, `git_commit`, `git_create_branch`, `git_merge`, `git_reset`). `write_file`, `filesystem_write_file`, and `edit_file` render color-coded unified diffs against the file on disk (plus pre-approval warnings for missing files or multi-match edits) before asking to approve or reject; `run_shell` supports approve, edit, or reject.
+- **Two-Stage 32K Context Protection:**
+  1. `ContextEditingMiddleware` (`ClearToolUsesEdit`) prunes older `ToolMessage` payloads at `16,000` tokens (`clear_at_least=4000`, `keep=4`) with zero extra LLM calls.
+  2. `SummarizationMiddleware` compacts older turns in SQLite at `22,000` tokens (keeping `6,000` tokens) using a dedicated `summary_llm` capped at `max_tokens=2048` and `512` thinking tokens (`LFM_SUMMARY_THINKING_BUDGET=512`), normalizing Unicode hyphens to ASCII.
 
-```bash
-./vendor/llama.cpp/build/bin/llama-bench \
-  -m ~/Downloads/LFM2.5-24B-A2B-QAD-Q2_K_L.gguf \
-  -ngl 99 -fa 1 -b 2048 -ub 2048 -ctk q8_0 -ctv q8_0
-```
+## 7. Benchmark Suite (`agent.benchmark`)
 
-## 7. Optional: User `systemd` Service
-
-Install and enable the user service:
+Run the isolated sandbox evaluation suite:
 
 ```bash
-mkdir -p ~/.config/systemd/user
-cp systemd/lfm-llama-server.service ~/.config/systemd/user/
-systemctl --user daemon-reload
-systemctl --user enable --now lfm-llama-server.service
-systemctl --user status lfm-llama-server.service
+.venv/bin/python -m agent.benchmark --mcp-compact --output eval_results/compact_mcp_v3.json
 ```
 
-View logs:
+### Final v3 Benchmark Results
 
-```bash
-journalctl --user -u lfm-llama-server.service -f
-```
+| Suite | Tasks Passed | Peak Server Prompt | Avg Prefill | Avg Decode | Avg KV Reuse | Compaction (`multiturn_context_compact`) |
+| :--- | :--- | ---: | ---: | ---: | ---: | :--- |
+| **Compact MCP** (`compact_mcp_v3.json`) | **5 / 5 PASS** | 12,487 tok | 352.4 tok/s | 23.7 tok/s | 67.7% | `5,496 -> 2,638` tok (`50.4s`), recalled both secrets |
+| **No MCP** (`no_mcp_v3.json`) | **2 / 3 PASS**\* | 9,783 tok | 320.9 tok/s | 21.2 tok/s | 53.7% | `5,435 -> 2,644` tok (`55.4s`), recalled both secrets |
+
+\*In `no_mcp_v3.json`, `builtin_inspect` proactively patched `src/pricing.py` on disk in the shared sandbox, so `builtin_edit_shell_hitl` saw the fix already applied and only ran `unittest` via `run_shell` (`unit_tests_pass_on_disk: True`, `hitl_gated_edit_file: False`). Running `builtin_edit_shell_hitl` standalone in `edit_routing_check.json` passed **1 / 1** (`edit_file` + `run_shell` both HITL-gated, `24.0s`).

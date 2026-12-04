@@ -44,7 +44,7 @@ def _format_search_results(matches: list[str], truncated: bool) -> str:
         output = output[:MAX_SEARCH_CHARS]
         truncated = True
     if truncated:
-        output += f"\n... (truncated; refine pattern, directory, or glob)"
+        output += "\n... (truncated; refine pattern, directory, or glob)"
     return output
 
 
@@ -79,6 +79,7 @@ def _rg_search(
         proc = subprocess.run(
             cmd,
             cwd=root,
+            check=False,
             capture_output=True,
             text=True,
             timeout=SEARCH_TIMEOUT_SECONDS,
@@ -220,7 +221,10 @@ def read_file(path: str, start_line: int = 1, end_line: int = 200) -> str:
 
     start = max(1, start_line)
     end = max(start, end_line)
-    lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
+    try:
+        lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError as exc:
+        return f"Error reading {path}: {exc}"
     selected = [
         f"{idx}: {line}"
         for idx, line in enumerate(lines[start - 1 : end], start=start)
@@ -235,22 +239,32 @@ def read_file(path: str, start_line: int = 1, end_line: int = 200) -> str:
 def write_file(path: str, content: str) -> str:
     """Create or overwrite a UTF-8 text file, creating parent directories if needed."""
     target = _resolve_path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(content, encoding="utf-8")
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+    except OSError as exc:
+        return f"Error writing {path}: {exc}"
     line_count = len(content.splitlines())
     return f"Wrote {len(content)} chars ({line_count} lines) to {path}"
 
 
 @tool
 def edit_file(path: str, old_text: str, new_text: str) -> str:
-    """Replace an exact, unique occurrence of old_text with new_text in a UTF-8 file."""
+    """Replace an exact, unique occurrence of old_text with new_text in a UTF-8 file. Always use this instead of run_shell to modify existing files."""
+    if not old_text:
+        return "Error: old_text must not be empty."
+
     target = _resolve_path(path)
     if not target.exists():
         return f"Error: File not found: {path}"
     if not target.is_file():
         return f"Error: Not a file: {path}"
 
-    original = target.read_text(encoding="utf-8")
+    try:
+        original = target.read_text(encoding="utf-8")
+    except (UnicodeDecodeError, OSError) as exc:
+        return f"Error reading {path}: {exc}"
+
     occurrences = original.count(old_text)
     if occurrences == 0:
         return f"Error: old_text not found in {path}"
@@ -258,17 +272,21 @@ def edit_file(path: str, old_text: str, new_text: str) -> str:
         return f"Error: old_text matched {occurrences} times in {path}; provide more context."
 
     updated = original.replace(old_text, new_text, 1)
-    target.write_text(updated, encoding="utf-8")
+    try:
+        target.write_text(updated, encoding="utf-8")
+    except OSError as exc:
+        return f"Error writing {path}: {exc}"
     return f"Updated {path} (1 replacement)."
 
 
 @tool
 def run_shell(command: str) -> str:
-    """Run a shell command with a 20s timeout and return exit code plus bounded stdout/stderr."""
+    """Run tests, linters, builds, or CLI commands (20s timeout); never use run_shell to create or edit files — use edit_file or write_file instead."""
     try:
         proc = subprocess.run(
             command,
             shell=True,
+            check=False,
             capture_output=True,
             text=True,
             timeout=SHELL_TIMEOUT_SECONDS,

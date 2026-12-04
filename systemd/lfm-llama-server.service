@@ -4,8 +4,8 @@ After=network.target
 
 [Service]
 Type=simple
-WorkingDirectory=%h/lfm-coding-agent
-ExecStart=%h/lfm-coding-agent/scripts/start_server.sh
+WorkingDirectory=/home/chetan/lfm-coding-agent
+ExecStart=/home/chetan/lfm-coding-agent/scripts/start_server.sh
 Restart=on-failure
 RestartSec=5
 

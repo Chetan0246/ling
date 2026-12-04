@@ -14,8 +14,8 @@ fi
 
 # Warn if Fedora GTT limit is below 11 GiB
 if [[ -r /sys/module/ttm/parameters/pages_limit ]]; then
-  CURRENT_PAGES="$(cat /sys/module/ttm/parameters/pages_limit)"
-  if [[ "${CURRENT_PAGES}" -lt "${EXPECTED_PAGES_LIMIT}" ]]; then
+  CURRENT_PAGES="$(tr -d '[:space:]' < /sys/module/ttm/parameters/pages_limit)"
+  if [[ "${CURRENT_PAGES}" =~ ^[0-9]+$ ]] && [[ "${CURRENT_PAGES}" -lt "${EXPECTED_PAGES_LIMIT}" ]]; then
     echo "Warning: ttm.pages_limit is ${CURRENT_PAGES} (< ${EXPECTED_PAGES_LIMIT}). Risk of Vulkan OOM." >&2
   fi
 fi
@@ -50,6 +50,7 @@ exec "${SERVER_BIN}" \
   -ctk q8_0 -ctv q8_0 \
   --jinja \
   --no-reasoning-preserve \
+  --reasoning-budget-message $'\nOkay, I have enough details to write the response.\n' \
   --cache-reuse 256 \
   --spec-type ngram-mod \
   --temp 0.1 --top-k 50 --repeat-penalty 1.05 \

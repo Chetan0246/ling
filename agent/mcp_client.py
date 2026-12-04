@@ -34,6 +34,13 @@ MUTATING_TOOL_KEYWORDS = (
     "git_reset",
     "checkout",
     "create_branch",
+    "merge",
+    "rebase",
+    "cherry_pick",
+    "stash",
+    "push",
+    "pull",
+    "apply",
     "write_file",
     "edit_file",
     "append_file",
@@ -55,7 +62,9 @@ def build_default_mcp_config(
     warnings_list: list[str] = []
 
     if "git" in enabled_servers:
-        if importlib.util.find_spec("mcp_server_git") is not None:
+        if not (workspace_dir / ".git").exists():
+            warnings_list.append("git MCP skipped: workspace is not a Git repository.")
+        elif importlib.util.find_spec("mcp_server_git") is not None:
             servers["git"] = {
                 "command": sys.executable,
                 "args": ["-m", "mcp_server_git", "--repository", workspace],
@@ -105,10 +114,11 @@ def _should_keep_tool(tool: BaseTool, compact_mode: bool) -> bool:
     name = tool.name.lower()
     if any(name.endswith(suffix) for suffix in SKIPPED_MCP_TOOL_SUFFIXES):
         return False
-    if compact_mode and name.startswith("filesystem_"):
-        if any(name.endswith(suffix) for suffix in COMPACT_SKIP_FS_SUFFIXES):
-            return False
-    return True
+    return not (
+        compact_mode
+        and name.startswith("filesystem_")
+        and any(name.endswith(suffix) for suffix in COMPACT_SKIP_FS_SUFFIXES)
+    )
 
 
 def is_mutating_mcp_tool(tool: BaseTool) -> bool:
@@ -149,12 +159,10 @@ async def open_mcp_tools(
         yield [], [], notes
         return
 
-    try:
+    with contextlib.suppress(ImportError):
         from langchain_core._api.beta_decorator import LangChainBetaWarning
 
         warnings.filterwarnings("ignore", category=LangChainBetaWarning)
-    except Exception:
-        pass
 
     try:
         from langchain.mcp import MCPAdapter
@@ -176,7 +184,7 @@ async def open_mcp_tools(
                     MCPAdapter({"mcpServers": {server_name: server_cfg}})
                 )
                 raw_tools = await adapter.list_tools()
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - MCPAdapter can raise McpError, ExceptionGroup, or OSError
                 notes.append(f"MCP server '{server_name}' failed to start: {exc}")
                 continue
 

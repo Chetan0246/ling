@@ -6,7 +6,6 @@ import argparse
 import asyncio
 import contextlib
 import json
-import os
 import statistics
 import subprocess
 import sys
@@ -14,45 +13,28 @@ import tempfile
 import time
 from collections.abc import AsyncIterator, Callable
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import httpx
-from langchain.agents import create_agent
-from langchain.agents.middleware import (
-    ClearToolUsesEdit,
-    ContextEditingMiddleware,
-    HumanInTheLoopMiddleware,
-    SummarizationMiddleware,
-)
-from langchain_core.messages import AIMessage, ToolMessage
+from langchain_core.messages import AIMessage
 from langchain_core.messages.utils import count_tokens_approximately
-from langchain_core.tools import BaseTool
-from langchain_openai import ChatOpenAI
 from langgraph.types import Command
 from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 
 from agent.main import (
-    CODING_SUMMARY_PROMPT,
     CONTEXT_WINDOW_TOKENS,
     MODEL_NAME,
     SERVER_URL,
-    SUMMARY_INPUT_TRIM_TOKENS,
-    SUMMARY_KEEP_TOKENS,
-    SUMMARY_MAX_OUTPUT_TOKENS,
-    SUMMARY_TRIGGER_TOKENS,
-    SYSTEM_PROMPT,
-    TOOL_PRUNE_KEEP_RECENT,
-    TOOL_PRUNE_MIN_RECLAIM,
-    TOOL_PRUNE_TRIGGER_TOKENS,
+    build_agent,
     check_server_health,
     compact_thread,
     open_async_sqlite_checkpointer,
 )
-from agent.mcp_client import is_mutating_mcp_tool, open_mcp_tools
+from agent.mcp_client import open_mcp_tools
 from agent.tools import TOOLS
 
 console = Console()
@@ -183,7 +165,10 @@ class _LlamaTimingTransport(httpx.AsyncBaseTransport):
             if record is not None:
                 self._collector.calls.append(record)
 
-        wrapped_stream = _InspectingByteStream(response.stream, _on_complete)
+        wrapped_stream = _InspectingByteStream(
+            cast(httpx.AsyncByteStream, response.stream),
+            _on_complete,
+        )
         return httpx.Response(
             status_code=response.status_code,
             headers=response.headers,
@@ -329,9 +314,11 @@ def _create_sandbox_repo(sandbox: Path) -> None:
 
     # Multi-kilotoken design notes to exercise context growth + compaction
     note_sections = [
-        f"# Local Inference Architecture Notes\n\nProject Codename: {CODENAME_SECRET}\n"
-        "Target Hardware: AMD Ryzen 7 250 + Radeon 780M (gfx1103), 1x16 GiB DDR5-5600.\n"
-        "Runtime Stack: Fedora Linux, Mesa Vulkan RADV, llama.cpp llama-server, LangChain 1.5.\n"
+        (
+            f"# Local Inference Architecture Notes\n\nProject Codename: {CODENAME_SECRET}\n"
+            "Target Hardware: AMD Ryzen 7 250 + Radeon 780M (gfx1103), 1x16 GiB DDR5-5600.\n"
+            "Runtime Stack: Fedora Linux, Mesa Vulkan RADV, llama.cpp llama-server, LangChain 1.5.\n"
+        )
     ]
     for i in range(1, 46):
         note_sections.append(
@@ -368,78 +355,6 @@ def _create_sandbox_repo(sandbox: Path) -> None:
     _git("config", "commit.gpgsign", "false")
     _git("add", ".")
     _git("commit", "-m", SANDBOX_COMMIT_MSG)
-
-
-def _build_instrumented_agent(
-    server_url: str,
-    model_name: str,
-    checkpointer: Any,
-    mcp_tools: list[BaseTool],
-    http_client: httpx.AsyncClient,
-) -> tuple[Any, ChatOpenAI]:
-    """Build the exact lfm-coding-agent stack wired to an instrumented httpx.AsyncClient."""
-    base_url = f"{server_url.rstrip('/')}/v1"
-    all_tools: list[BaseTool] = [*TOOLS, *mcp_tools]
-
-    llm = ChatOpenAI(
-        base_url=base_url,
-        api_key="local-no-key-needed",
-        model=model_name,
-        temperature=0.1,
-        stream_usage=True,
-        http_async_client=http_client,
-        extra_body={"top_k": 50, "repeat_penalty": 1.05},
-    )
-
-    summary_llm = ChatOpenAI(
-        base_url=base_url,
-        api_key="local-no-key-needed",
-        model=model_name,
-        temperature=0.1,
-        max_tokens=SUMMARY_MAX_OUTPUT_TOKENS,
-        stream_usage=True,
-        http_async_client=http_client,
-        extra_body={"top_k": 50, "repeat_penalty": 1.05},
-    )
-
-    summarization = SummarizationMiddleware(
-        model=summary_llm,
-        trigger=("tokens", SUMMARY_TRIGGER_TOKENS),
-        keep=("tokens", SUMMARY_KEEP_TOKENS),
-        summary_prompt=CODING_SUMMARY_PROMPT,
-        trim_tokens_to_summarize=SUMMARY_INPUT_TRIM_TOKENS,
-    )
-
-    context_editing = ContextEditingMiddleware(
-        edits=[
-            ClearToolUsesEdit(
-                trigger=TOOL_PRUNE_TRIGGER_TOKENS,
-                clear_at_least=TOOL_PRUNE_MIN_RECLAIM,
-                keep=TOOL_PRUNE_KEEP_RECENT,
-                clear_tool_inputs=False,
-                placeholder="[older tool output cleared to save context]",
-            )
-        ],
-        token_count_method="approximate",
-    )
-
-    interrupt_on: dict[str, dict[str, Any]] = {
-        "run_shell": {"allowed_decisions": ["approve", "edit", "reject"]},
-        "write_file": {"allowed_decisions": ["approve", "reject"]},
-        "edit_file": {"allowed_decisions": ["approve", "reject"]},
-    }
-    for tool in mcp_tools:
-        if is_mutating_mcp_tool(tool):
-            interrupt_on[tool.name] = {"allowed_decisions": ["approve", "reject"]}
-
-    agent = create_agent(
-        model=llm,
-        tools=all_tools,
-        system_prompt=SYSTEM_PROMPT,
-        checkpointer=checkpointer,
-        middleware=[summarization, context_editing, HumanInTheLoopMiddleware(interrupt_on=interrupt_on)],
-    )
-    return agent, summary_llm
 
 
 def _aggregate_calls(calls: list[CallTiming]) -> tuple[float, float, float, int]:
@@ -577,329 +492,341 @@ async def run_suite(args: argparse.Namespace) -> int:
         timeout = httpx.Timeout(connect=10.0, read=180.0, write=30.0, pool=10.0)
 
         with contextlib.chdir(sandbox):
-            async with httpx.AsyncClient(transport=transport, timeout=timeout) as http_client:
-                async with open_async_sqlite_checkpointer(db_path) as (_conn, checkpointer):
-                    async with open_mcp_tools(
-                        workspace_dir=sandbox,
-                        enabled_servers=enabled_mcp,
-                        compact_mode=args.mcp_compact,
-                    ) as (mcp_tools, connected_mcp, mcp_warnings):
-                        for note in mcp_warnings:
-                            console.print(f"[yellow]MCP note:[/yellow] {note}")
+            async with (
+                httpx.AsyncClient(transport=transport, timeout=timeout) as http_client,
+                open_async_sqlite_checkpointer(db_path) as (_conn, checkpointer),
+                open_mcp_tools(
+                    workspace_dir=sandbox,
+                    enabled_servers=enabled_mcp,
+                    compact_mode=args.mcp_compact,
+                ) as (mcp_tools, connected_mcp, mcp_warnings),
+            ):
+                for note in mcp_warnings:
+                    console.print(f"[yellow]MCP note:[/yellow] {note}")
 
-                        agent, summary_llm = _build_instrumented_agent(
-                            SERVER_URL,
-                            MODEL_NAME,
-                            checkpointer=checkpointer,
-                            mcp_tools=mcp_tools,
-                            http_client=http_client,
+                agent, summary_llm, _gated = build_agent(
+                    SERVER_URL,
+                    MODEL_NAME,
+                    checkpointer=checkpointer,
+                    mcp_tools=mcp_tools,
+                    http_async_client=http_client,
+                    stream_usage=True,
+                )
+
+                console.print(
+                    Panel(
+                        f"Model: {MODEL_NAME}\n"
+                        f"Server: {SERVER_URL}\n"
+                        f"Sandbox: {sandbox}\n"
+                        f"Tools: {len(TOOLS)} built-in + {len(mcp_tools)} MCP ({', '.join(connected_mcp) or 'none'})",
+                        title="lfm-coding-agent Benchmark Suite",
+                        border_style="blue",
+                    )
+                )
+
+                # 1. Built-in inspection (list/search/read)
+                if "builtin_inspect" in requested_tasks:
+                    console.print("[bold cyan]Running Task 1/5:[/bold cyan] builtin_inspect")
+                    reply, snap, calls = await _run_benchmark_turn(
+                        agent,
+                        collector,
+                        thread_id="eval-builtin-inspect",
+                        label="builtin_inspect",
+                        prompt=(
+                            "Use search_files and read_file to find the bug in src/pricing.py. "
+                            "Do not modify any files. Reply with the buggy function name and explain what is wrong."
+                        ),
+                    )
+                    checks = {
+                        "used_search_or_list": any(
+                            t in {"search_files", "list_files"} for t in snap.tools_called
+                        ),
+                        "used_read_file": "read_file" in snap.tools_called,
+                        "identified_function": "apply_discount" in reply,
+                    }
+                    passed = all(checks.values())
+                    results.append(
+                        TaskResult(
+                            name="builtin_inspect",
+                            status="PASS" if passed else "FAIL",
+                            reason="ok" if passed else f"failed checks: {checks}",
+                            checks=checks,
+                            tools_called=snap.tools_called,
+                            hitl_gated=snap.hitl_gated,
+                            peak_ctx_tokens=snap.approx_ctx_tokens,
+                            avg_prefill_tps=snap.avg_prefill_tps,
+                            avg_decode_tps=snap.avg_decode_tps,
+                            avg_cache_hit_pct=snap.cache_hit_pct,
+                            wall_s=snap.wall_s,
+                            turns=[snap],
+                            raw_calls=calls,
+                        )
+                    )
+
+                # 2. Built-in edit_file + run_shell + HITL gating
+                if "builtin_edit_shell_hitl" in requested_tasks:
+                    console.print("[bold cyan]Running Task 2/5:[/bold cyan] builtin_edit_shell_hitl")
+                    await asyncio.to_thread(
+                        subprocess.run,
+                        ["git", "checkout", "--", "."],
+                        cwd=sandbox,
+                        check=True,
+                        capture_output=True,
+                    )
+                    reply, snap, calls = await _run_benchmark_turn(
+                        agent,
+                        collector,
+                        thread_id="eval-builtin-edit",
+                        label="builtin_edit_shell_hitl",
+                        prompt=(
+                            "Read src/pricing.py, fix the discount calculation bug with edit_file "
+                            "so it subtracts the discount, then run `python3 -m unittest discover -s tests` "
+                            "using run_shell to verify the tests pass."
+                        ),
+                    )
+                    verify_proc = await asyncio.to_thread(
+                        subprocess.run,
+                        [sys.executable, "-m", "unittest", "discover", "-s", "tests"],
+                        cwd=sandbox,
+                        check=False,
+                        capture_output=True,
+                        text=True,
+                    )
+                    checks = {
+                        "hitl_gated_edit_file": "edit_file" in snap.hitl_gated,
+                        "hitl_gated_run_shell": "run_shell" in snap.hitl_gated,
+                        "unit_tests_pass_on_disk": verify_proc.returncode == 0,
+                    }
+                    passed = all(checks.values())
+                    results.append(
+                        TaskResult(
+                            name="builtin_edit_shell_hitl",
+                            status="PASS" if passed else "FAIL",
+                            reason="ok" if passed else f"failed checks: {checks}",
+                            checks=checks,
+                            tools_called=snap.tools_called,
+                            hitl_gated=snap.hitl_gated,
+                            peak_ctx_tokens=snap.approx_ctx_tokens,
+                            avg_prefill_tps=snap.avg_prefill_tps,
+                            avg_decode_tps=snap.avg_decode_tps,
+                            avg_cache_hit_pct=snap.cache_hit_pct,
+                            wall_s=snap.wall_s,
+                            turns=[snap],
+                            raw_calls=calls,
+                        )
+                    )
+
+                # 3. MCP Git tool calling
+                if "mcp_git_inspect" in requested_tasks:
+                    if "git" not in connected_mcp:
+                        results.append(
+                            TaskResult(
+                                name="mcp_git_inspect",
+                                status="SKIP",
+                                reason="git MCP server not connected",
+                            )
+                        )
+                    else:
+                        console.print("[bold cyan]Running Task 3/5:[/bold cyan] mcp_git_inspect")
+                        reply, snap, calls = await _run_benchmark_turn(
+                            agent,
+                            collector,
+                            thread_id="eval-mcp-git",
+                            label="mcp_git_inspect",
+                            prompt=(
+                                "Using only the git_* MCP tools (do not use run_shell), "
+                                "check the repository status and show the latest commit message."
+                            ),
+                        )
+                        used_git_mcp = any(t.startswith("git_") for t in snap.tools_called)
+                        checks = {
+                            "called_git_mcp": used_git_mcp,
+                            "avoided_run_shell": "run_shell" not in snap.tools_called,
+                            "reported_commit_msg": SANDBOX_COMMIT_MSG.lower() in reply.lower(),
+                        }
+                        passed = all(checks.values())
+                        results.append(
+                            TaskResult(
+                                name="mcp_git_inspect",
+                                status="PASS" if passed else "FAIL",
+                                reason="ok" if passed else f"failed checks: {checks}",
+                                checks=checks,
+                                tools_called=snap.tools_called,
+                                hitl_gated=snap.hitl_gated,
+                                peak_ctx_tokens=snap.approx_ctx_tokens,
+                                avg_prefill_tps=snap.avg_prefill_tps,
+                                avg_decode_tps=snap.avg_decode_tps,
+                                avg_cache_hit_pct=snap.cache_hit_pct,
+                                wall_s=snap.wall_s,
+                                turns=[snap],
+                                raw_calls=calls,
+                            )
                         )
 
-                        console.print(
-                            Panel(
-                                f"Model: {MODEL_NAME}\n"
-                                f"Server: {SERVER_URL}\n"
-                                f"Sandbox: {sandbox}\n"
-                                f"Tools: {len(TOOLS)} built-in + {len(mcp_tools)} MCP ({', '.join(connected_mcp) or 'none'})",
-                                title="lfm-coding-agent Benchmark Suite",
-                                border_style="blue",
+                # 4. MCP Filesystem tool calling
+                if "mcp_filesystem_inspect" in requested_tasks:
+                    if "filesystem" not in connected_mcp:
+                        results.append(
+                            TaskResult(
+                                name="mcp_filesystem_inspect",
+                                status="SKIP",
+                                reason="filesystem MCP server not connected",
+                            )
+                        )
+                    else:
+                        console.print("[bold cyan]Running Task 4/5:[/bold cyan] mcp_filesystem_inspect")
+                        reply, snap, calls = await _run_benchmark_turn(
+                            agent,
+                            collector,
+                            thread_id="eval-mcp-fs",
+                            label="mcp_filesystem_inspect",
+                            prompt=(
+                                "Using a filesystem_* MCP tool (such as filesystem_directory_tree or "
+                                "filesystem_list_directory), inspect this workspace and list the files "
+                                "inside src/ and tests/."
+                            ),
+                        )
+                        used_fs_mcp = any(t.startswith("filesystem_") for t in snap.tools_called)
+                        checks = {
+                            "called_filesystem_mcp": used_fs_mcp,
+                            "found_pricing_py": "pricing.py" in reply,
+                            "found_test_pricing_py": "test_pricing.py" in reply,
+                        }
+                        passed = all(checks.values())
+                        results.append(
+                            TaskResult(
+                                name="mcp_filesystem_inspect",
+                                status="PASS" if passed else "FAIL",
+                                reason="ok" if passed else f"failed checks: {checks}",
+                                checks=checks,
+                                tools_called=snap.tools_called,
+                                hitl_gated=snap.hitl_gated,
+                                peak_ctx_tokens=snap.approx_ctx_tokens,
+                                avg_prefill_tps=snap.avg_prefill_tps,
+                                avg_decode_tps=snap.avg_decode_tps,
+                                avg_cache_hit_pct=snap.cache_hit_pct,
+                                wall_s=snap.wall_s,
+                                turns=[snap],
+                                raw_calls=calls,
                             )
                         )
 
-                        # 1. Built-in inspection (list/search/read)
-                        if "builtin_inspect" in requested_tasks:
-                            console.print("[bold cyan]Running Task 1/5:[/bold cyan] builtin_inspect")
-                            reply, snap, calls = await _run_benchmark_turn(
-                                agent,
-                                collector,
-                                thread_id="eval-builtin-inspect",
-                                label="builtin_inspect",
-                                prompt=(
-                                    "Use search_files and read_file to find the bug in src/pricing.py. "
-                                    "Reply with the buggy function name and explain what is wrong."
-                                ),
-                            )
-                            checks = {
-                                "used_search_or_list": any(
-                                    t in {"search_files", "list_files"} for t in snap.tools_called
-                                ),
-                                "used_read_file": "read_file" in snap.tools_called,
-                                "identified_function": "apply_discount" in reply,
-                            }
-                            passed = all(checks.values())
-                            results.append(
-                                TaskResult(
-                                    name="builtin_inspect",
-                                    status="PASS" if passed else "FAIL",
-                                    reason="ok" if passed else f"failed checks: {checks}",
-                                    checks=checks,
-                                    tools_called=snap.tools_called,
-                                    hitl_gated=snap.hitl_gated,
-                                    peak_ctx_tokens=snap.approx_ctx_tokens,
-                                    avg_prefill_tps=snap.avg_prefill_tps,
-                                    avg_decode_tps=snap.avg_decode_tps,
-                                    avg_cache_hit_pct=snap.cache_hit_pct,
-                                    wall_s=snap.wall_s,
-                                    turns=[snap],
-                                    raw_calls=calls,
-                                )
-                            )
+                # 5. Multi-turn context tracking + manual /compact + recall
+                if "multiturn_context_compact" in requested_tasks:
+                    console.print("[bold cyan]Running Task 5/5:[/bold cyan] multiturn_context_compact")
+                    mt_thread = "eval-multiturn-ctx"
+                    mt_turns: list[TurnSnapshot] = []
+                    mt_calls: list[CallTiming] = []
 
-                        # 2. Built-in edit_file + run_shell + HITL gating
-                        if "builtin_edit_shell_hitl" in requested_tasks:
-                            console.print("[bold cyan]Running Task 2/5:[/bold cyan] builtin_edit_shell_hitl")
-                            reply, snap, calls = await _run_benchmark_turn(
-                                agent,
-                                collector,
-                                thread_id="eval-builtin-edit",
-                                label="builtin_edit_shell_hitl",
-                                prompt=(
-                                    "Read src/pricing.py, fix the discount calculation bug with edit_file "
-                                    "so it subtracts the discount, then run `python3 -m unittest discover -s tests` "
-                                    "using run_shell to verify the tests pass."
-                                ),
-                            )
-                            verify_proc = subprocess.run(
-                                [sys.executable, "-m", "unittest", "discover", "-s", "tests"],
-                                cwd=sandbox,
-                                capture_output=True,
-                                text=True,
-                            )
-                            checks = {
-                                "hitl_gated_edit_file": "edit_file" in snap.hitl_gated,
-                                "hitl_gated_run_shell": "run_shell" in snap.hitl_gated,
-                                "unit_tests_pass_on_disk": verify_proc.returncode == 0,
-                            }
-                            passed = all(checks.values())
-                            results.append(
-                                TaskResult(
-                                    name="builtin_edit_shell_hitl",
-                                    status="PASS" if passed else "FAIL",
-                                    reason="ok" if passed else f"failed checks: {checks}",
-                                    checks=checks,
-                                    tools_called=snap.tools_called,
-                                    hitl_gated=snap.hitl_gated,
-                                    peak_ctx_tokens=snap.approx_ctx_tokens,
-                                    avg_prefill_tps=snap.avg_prefill_tps,
-                                    avg_decode_tps=snap.avg_decode_tps,
-                                    avg_cache_hit_pct=snap.cache_hit_pct,
-                                    wall_s=snap.wall_s,
-                                    turns=[snap],
-                                    raw_calls=calls,
-                                )
-                            )
+                    # Turn 1: Load architecture notes (~1.6K tokens)
+                    r1, s1, c1 = await _run_benchmark_turn(
+                        agent,
+                        collector,
+                        thread_id=mt_thread,
+                        label="turn1_read_notes",
+                        prompt=(
+                            "Read docs/architecture_notes.md (lines 1 to 250), note the exact "
+                            "Project Codename, and summarize the hardware stack in 2 short bullets."
+                        ),
+                    )
+                    mt_turns.append(s1)
+                    mt_calls.extend(c1)
 
-                        # 3. MCP Git tool calling
-                        if "mcp_git_inspect" in requested_tasks:
-                            if "git" not in connected_mcp:
-                                results.append(
-                                    TaskResult(
-                                        name="mcp_git_inspect",
-                                        status="SKIP",
-                                        reason="git MCP server not connected",
-                                    )
-                                )
-                            else:
-                                console.print("[bold cyan]Running Task 3/5:[/bold cyan] mcp_git_inspect")
-                                reply, snap, calls = await _run_benchmark_turn(
-                                    agent,
-                                    collector,
-                                    thread_id="eval-mcp-git",
-                                    label="mcp_git_inspect",
-                                    prompt=(
-                                        "Using only the git_* MCP tools (do not use run_shell), "
-                                        "check the repository status and show the latest commit message."
-                                    ),
-                                )
-                                used_git_mcp = any(t.startswith("git_") for t in snap.tools_called)
-                                checks = {
-                                    "called_git_mcp": used_git_mcp,
-                                    "avoided_run_shell": "run_shell" not in snap.tools_called,
-                                    "reported_commit_msg": SANDBOX_COMMIT_MSG.lower() in reply.lower(),
-                                }
-                                passed = all(checks.values())
-                                results.append(
-                                    TaskResult(
-                                        name="mcp_git_inspect",
-                                        status="PASS" if passed else "FAIL",
-                                        reason="ok" if passed else f"failed checks: {checks}",
-                                        checks=checks,
-                                        tools_called=snap.tools_called,
-                                        hitl_gated=snap.hitl_gated,
-                                        peak_ctx_tokens=snap.approx_ctx_tokens,
-                                        avg_prefill_tps=snap.avg_prefill_tps,
-                                        avg_decode_tps=snap.avg_decode_tps,
-                                        avg_cache_hit_pct=snap.cache_hit_pct,
-                                        wall_s=snap.wall_s,
-                                        turns=[snap],
-                                        raw_calls=calls,
-                                    )
-                                )
+                    # Turn 2: Load benchmark log (~1.8K tokens)
+                    r2, s2, c2 = await _run_benchmark_turn(
+                        agent,
+                        collector,
+                        thread_id=mt_thread,
+                        label="turn2_read_log",
+                        prompt=(
+                            "Now read logs/bench_run.log (lines 1 to 150) and report the exact "
+                            "ERROR code logged there."
+                        ),
+                    )
+                    mt_turns.append(s2)
+                    mt_calls.extend(c2)
+                    ctx_before_compact = s2.approx_ctx_tokens
 
-                        # 4. MCP Filesystem tool calling
-                        if "mcp_filesystem_inspect" in requested_tasks:
-                            if "filesystem" not in connected_mcp:
-                                results.append(
-                                    TaskResult(
-                                        name="mcp_filesystem_inspect",
-                                        status="SKIP",
-                                        reason="filesystem MCP server not connected",
-                                    )
-                                )
-                            else:
-                                console.print("[bold cyan]Running Task 4/5:[/bold cyan] mcp_filesystem_inspect")
-                                reply, snap, calls = await _run_benchmark_turn(
-                                    agent,
-                                    collector,
-                                    thread_id="eval-mcp-fs",
-                                    label="mcp_filesystem_inspect",
-                                    prompt=(
-                                        "Using a filesystem_* MCP tool (such as filesystem_directory_tree or "
-                                        "filesystem_list_directory), inspect this workspace and list the files "
-                                        "inside src/ and tests/."
-                                    ),
-                                )
-                                used_fs_mcp = any(t.startswith("filesystem_") for t in snap.tools_called)
-                                checks = {
-                                    "called_filesystem_mcp": used_fs_mcp,
-                                    "found_pricing_py": "pricing.py" in reply,
-                                    "found_test_pricing_py": "test_pricing.py" in reply,
-                                }
-                                passed = all(checks.values())
-                                results.append(
-                                    TaskResult(
-                                        name="mcp_filesystem_inspect",
-                                        status="PASS" if passed else "FAIL",
-                                        reason="ok" if passed else f"failed checks: {checks}",
-                                        checks=checks,
-                                        tools_called=snap.tools_called,
-                                        hitl_gated=snap.hitl_gated,
-                                        peak_ctx_tokens=snap.approx_ctx_tokens,
-                                        avg_prefill_tps=snap.avg_prefill_tps,
-                                        avg_decode_tps=snap.avg_decode_tps,
-                                        avg_cache_hit_pct=snap.cache_hit_pct,
-                                        wall_s=snap.wall_s,
-                                        turns=[snap],
-                                        raw_calls=calls,
-                                    )
-                                )
+                    # Manual /compact step
+                    compact_mark = collector.mark()
+                    t_compact = time.perf_counter()
+                    await compact_thread(
+                        agent,
+                        summary_llm,
+                        mt_thread,
+                        focus="preserve exact Project Codename and exact ERROR code",
+                    )
+                    compact_wall = round(time.perf_counter() - t_compact, 2)
+                    compact_calls = collector.since(compact_mark)
+                    c_pp, c_tg, c_cache, c_max_p = _aggregate_calls(compact_calls)
+                    post_state = await agent.aget_state({"configurable": {"thread_id": mt_thread}})
+                    post_msgs = list((getattr(post_state, "values", None) or {}).get("messages", []))
+                    ctx_after_compact = count_tokens_approximately(post_msgs) if post_msgs else 0
+                    mt_turns.append(
+                        TurnSnapshot(
+                            label="manual_compact",
+                            messages_after=len(post_msgs),
+                            approx_ctx_tokens=ctx_after_compact,
+                            ctx_pct=round(min(100.0, ctx_after_compact / CONTEXT_WINDOW_TOKENS * 100.0), 1),
+                            llm_calls=len(compact_calls),
+                            tools_called=[],
+                            hitl_gated=[],
+                            prompt_tokens_max=c_max_p,
+                            cache_hit_pct=c_cache,
+                            avg_prefill_tps=c_pp,
+                            avg_decode_tps=c_tg,
+                            wall_s=compact_wall,
+                        )
+                    )
+                    mt_calls.extend(compact_calls)
 
-                        # 5. Multi-turn context tracking + manual /compact + recall
-                        if "multiturn_context_compact" in requested_tasks:
-                            console.print("[bold cyan]Running Task 5/5:[/bold cyan] multiturn_context_compact")
-                            mt_thread = "eval-multiturn-ctx"
-                            mt_turns: list[TurnSnapshot] = []
-                            mt_calls: list[CallTiming] = []
+                    # Turn 3: Recall both secrets post-compaction without tools
+                    r3, s3, c3 = await _run_benchmark_turn(
+                        agent,
+                        collector,
+                        thread_id=mt_thread,
+                        label="turn3_recall_post_compact",
+                        prompt=(
+                            "Without calling any tools, state both the exact Project Codename from "
+                            "architecture_notes.md and the exact ERROR code from bench_run.log."
+                        ),
+                    )
+                    mt_turns.append(s3)
+                    mt_calls.extend(c3)
 
-                            # Turn 1: Load architecture notes (~1.6K tokens)
-                            r1, s1, c1 = await _run_benchmark_turn(
-                                agent,
-                                collector,
-                                thread_id=mt_thread,
-                                label="turn1_read_notes",
-                                prompt=(
-                                    "Read docs/architecture_notes.md (lines 1 to 250), note the exact "
-                                    "Project Codename, and summarize the hardware stack in 2 short bullets."
-                                ),
-                            )
-                            mt_turns.append(s1)
-                            mt_calls.extend(c1)
-
-                            # Turn 2: Load benchmark log (~1.8K tokens)
-                            r2, s2, c2 = await _run_benchmark_turn(
-                                agent,
-                                collector,
-                                thread_id=mt_thread,
-                                label="turn2_read_log",
-                                prompt=(
-                                    "Now read logs/bench_run.log (lines 1 to 150) and report the exact "
-                                    "ERROR code logged there."
-                                ),
-                            )
-                            mt_turns.append(s2)
-                            mt_calls.extend(c2)
-                            ctx_before_compact = s2.approx_ctx_tokens
-
-                            # Manual /compact step
-                            compact_mark = collector.mark()
-                            t_compact = time.perf_counter()
-                            await compact_thread(
-                                agent,
-                                summary_llm,
-                                mt_thread,
-                                focus="preserve exact Project Codename and exact ERROR code",
-                            )
-                            compact_wall = round(time.perf_counter() - t_compact, 2)
-                            compact_calls = collector.since(compact_mark)
-                            c_pp, c_tg, c_cache, c_max_p = _aggregate_calls(compact_calls)
-                            post_state = await agent.aget_state({"configurable": {"thread_id": mt_thread}})
-                            post_msgs = list((getattr(post_state, "values", None) or {}).get("messages", []))
-                            ctx_after_compact = count_tokens_approximately(post_msgs) if post_msgs else 0
-                            mt_turns.append(
-                                TurnSnapshot(
-                                    label="manual_compact",
-                                    messages_after=len(post_msgs),
-                                    approx_ctx_tokens=ctx_after_compact,
-                                    ctx_pct=round(min(100.0, ctx_after_compact / CONTEXT_WINDOW_TOKENS * 100.0), 1),
-                                    llm_calls=len(compact_calls),
-                                    tools_called=[],
-                                    hitl_gated=[],
-                                    prompt_tokens_max=c_max_p,
-                                    cache_hit_pct=c_cache,
-                                    avg_prefill_tps=c_pp,
-                                    avg_decode_tps=c_tg,
-                                    wall_s=compact_wall,
-                                )
-                            )
-                            mt_calls.extend(compact_calls)
-
-                            # Turn 3: Recall both secrets post-compaction without tools
-                            r3, s3, c3 = await _run_benchmark_turn(
-                                agent,
-                                collector,
-                                thread_id=mt_thread,
-                                label="turn3_recall_post_compact",
-                                prompt=(
-                                    "Without calling any tools, state both the exact Project Codename from "
-                                    "architecture_notes.md and the exact ERROR code from bench_run.log."
-                                ),
-                            )
-                            mt_turns.append(s3)
-                            mt_calls.extend(c3)
-
-                            avg_pp, avg_tg, avg_cache, _ = _aggregate_calls(mt_calls)
-                            checks = {
-                                "turn1_found_codename": CODENAME_SECRET in r1,
-                                "turn2_found_error_code": ERROR_CODE_SECRET in r2,
-                                "compaction_reduced_tokens": ctx_after_compact < ctx_before_compact,
-                                "turn3_recalled_codename": CODENAME_SECRET in r3,
-                                "turn3_recalled_error_code": ERROR_CODE_SECRET in r3,
-                            }
-                            passed = all(checks.values())
-                            results.append(
-                                TaskResult(
-                                    name="multiturn_context_compact",
-                                    status="PASS" if passed else "FAIL",
-                                    reason="ok" if passed else f"failed checks: {checks}",
-                                    checks=checks,
-                                    tools_called=[t for s in mt_turns for t in s.tools_called],
-                                    hitl_gated=[h for s in mt_turns for h in s.hitl_gated],
-                                    peak_ctx_tokens=max(s.approx_ctx_tokens for s in mt_turns),
-                                    avg_prefill_tps=avg_pp,
-                                    avg_decode_tps=avg_tg,
-                                    avg_cache_hit_pct=avg_cache,
-                                    wall_s=round(sum(s.wall_s for s in mt_turns), 2),
-                                    turns=mt_turns,
-                                    raw_calls=mt_calls,
-                                )
-                            )
+                    avg_pp, avg_tg, avg_cache, _ = _aggregate_calls(mt_calls)
+                    checks = {
+                        "turn1_found_codename": CODENAME_SECRET in r1,
+                        "turn2_found_error_code": ERROR_CODE_SECRET in r2,
+                        "compaction_reduced_tokens": ctx_after_compact < ctx_before_compact,
+                        "turn3_recalled_codename": CODENAME_SECRET in r3,
+                        "turn3_recalled_error_code": ERROR_CODE_SECRET in r3,
+                    }
+                    passed = all(checks.values())
+                    results.append(
+                        TaskResult(
+                            name="multiturn_context_compact",
+                            status="PASS" if passed else "FAIL",
+                            reason="ok" if passed else f"failed checks: {checks}",
+                            checks=checks,
+                            tools_called=[t for s in mt_turns for t in s.tools_called],
+                            hitl_gated=[h for s in mt_turns for h in s.hitl_gated],
+                            peak_ctx_tokens=max(s.approx_ctx_tokens for s in mt_turns),
+                            avg_prefill_tps=avg_pp,
+                            avg_decode_tps=avg_tg,
+                            avg_cache_hit_pct=avg_cache,
+                            wall_s=round(sum(s.wall_s for s in mt_turns), 2),
+                            turns=mt_turns,
+                            raw_calls=mt_calls,
+                        )
+                    )
 
     _render_report(results, collector.calls)
 
     if report_path is not None:
         report_path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
-            "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+            "timestamp_utc": datetime.now(UTC).isoformat(),
             "model": MODEL_NAME,
             "server_url": SERVER_URL,
             "context_window": CONTEXT_WINDOW_TOKENS,

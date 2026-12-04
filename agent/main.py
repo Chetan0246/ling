@@ -6,7 +6,10 @@ import argparse
 import asyncio
 import contextlib
 import difflib
+import hashlib
 import os
+import re
+import subprocess
 import sys
 import uuid
 from collections.abc import AsyncIterator
@@ -20,6 +23,7 @@ from langchain.agents.middleware import (
     ClearToolUsesEdit,
     ContextEditingMiddleware,
     HumanInTheLoopMiddleware,
+    InterruptOnConfig,
     SummarizationMiddleware,
 )
 from langchain_core.messages import (
@@ -37,6 +41,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from langgraph.graph.message import REMOVE_ALL_MESSAGES
 from langgraph.types import Command
+from pydantic import SecretStr
 from rich.console import Console, Group
 from rich.panel import Panel
 from rich.table import Table
@@ -47,7 +52,6 @@ from agent.tools import TOOLS
 
 SERVER_URL = os.getenv("LFM_SERVER_URL", "http://127.0.0.1:8080")
 MODEL_NAME = os.getenv("LFM_MODEL_NAME", "LFM2.5-24B-A2B-QAD-Q2_K_L")
-DEFAULT_DB_PATH = os.getenv("LFM_CHECKPOINT_DB", ".lfm_agent/checkpoints.sqlite")
 
 # Context budget for LFM2.5-24B-A2B at llama-server -c 32768 (overridable via env)
 CONTEXT_WINDOW_TOKENS = int(os.getenv("LFM_CONTEXT_LIMIT", "32768"))
@@ -58,7 +62,12 @@ SUMMARY_TRIGGER_TOKENS = int(os.getenv("LFM_SUMMARY_TRIGGER_TOKENS", "22000"))
 SUMMARY_KEEP_TOKENS = int(os.getenv("LFM_SUMMARY_KEEP_TOKENS", "6000"))
 SUMMARY_INPUT_TRIM_TOKENS = int(os.getenv("LFM_SUMMARY_INPUT_TRIM", "10000"))
 SUMMARY_MAX_OUTPUT_TOKENS = int(os.getenv("LFM_SUMMARY_MAX_TOKENS", "2048"))
+SUMMARY_THINKING_BUDGET = int(os.getenv("LFM_SUMMARY_THINKING_BUDGET", "512"))
 MANUAL_COMPACT_KEEP_TOKENS = int(os.getenv("LFM_COMPACT_KEEP_TOKENS", "2000"))
+
+_UNICODE_HYPHENS = str.maketrans(
+    {"\u2010": "-", "\u2011": "-", "\u2012": "-", "\u2013": "-", "\u2212": "-"}
+)
 
 UI_TOOL_PREVIEW_LINES = 20
 UI_TOOL_PREVIEW_CHARS = 1200
@@ -67,7 +76,8 @@ UI_DIFF_MAX_LINES = 80
 SYSTEM_PROMPT = (
     "You are a concise, accurate local coding agent running on Fedora Linux. "
     "Use search_files, list_files, and git_* MCP tools to inspect the repo before editing. "
-    "Prefer built-in read_file, edit_file, and write_file for code edits unless a specialized MCP tool is needed. "
+    "Always use edit_file or write_file to modify or create files — never use run_shell (sed, tee, cat, python -c, etc.) for file edits. "
+    "Reserve run_shell strictly for running tests, linters, builds, or read-only diagnostics. "
     "Output tool calls as valid JSON objects. "
     "Keep final responses direct and grounded in tool output."
 )
@@ -79,6 +89,7 @@ CODING_SUMMARY_PROMPT = (
     "- Exact file paths inspected, created, or modified (and key symbol/line details)\n"
     "- Git state, shell commands run, pass/fail outcomes, and error messages\n"
     "- Open bugs, pending steps, or user rejections\n"
+    "- Use plain ASCII hyphens (-) and quotes for all identifiers, flags, file paths, and error codes.\n"
     "Omit raw file dumps and filler.\n\n"
     "Messages to summarize:\n{messages}\n"
 )
@@ -94,6 +105,50 @@ def check_server_health(server_url: str = SERVER_URL) -> bool:
         return resp.status_code == 200
     except httpx.HTTPError:
         return False
+
+
+def detect_workspace(start_dir: Path | None = None) -> tuple[Path, bool]:
+    """Detect the Git repository root from start_dir, falling back to start_dir."""
+    base = (start_dir or Path.cwd()).expanduser().resolve()
+    if base.exists() and not base.is_dir():
+        base = base.parent
+
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "--show-toplevel"],
+            cwd=base,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=3.0,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return base, False
+
+    if proc.returncode == 0 and proc.stdout.strip():
+        return Path(proc.stdout.strip()).resolve(), True
+    return base, False
+
+
+def resolve_checkpoint_db(workspace_dir: Path, explicit_db: str | None) -> Path:
+    """Resolve SQLite checkpoint DB path via --db, LFM_CHECKPOINT_DB, or XDG state dir."""
+    if explicit_db and explicit_db.strip():
+        return Path(explicit_db).expanduser().resolve()
+
+    env_db = os.getenv("LFM_CHECKPOINT_DB", "").strip()
+    if env_db:
+        return Path(env_db).expanduser().resolve()
+
+    xdg_state = os.getenv("XDG_STATE_HOME", "").strip()
+    state_home = (
+        Path(xdg_state).expanduser().resolve()
+        if xdg_state
+        else (Path.home() / ".local" / "state").resolve()
+    )
+    resolved_ws = workspace_dir.resolve()
+    digest = hashlib.sha256(str(resolved_ws).encode("utf-8")).hexdigest()[:10]
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "-", resolved_ws.name or "root").strip("-") or "workspace"
+    return state_home / "lfm-agent" / "repos" / f"{slug}-{digest}" / "checkpoints.sqlite"
 
 
 @contextlib.asynccontextmanager
@@ -129,15 +184,27 @@ async def list_saved_threads(
     return [(str(tid), int(count), str(latest)) for tid, count, latest in rows]
 
 
-def _make_summary_llm(server_url: str, model_name: str) -> ChatOpenAI:
+def _make_summary_llm(
+    server_url: str,
+    model_name: str,
+    http_async_client: httpx.AsyncClient | None = None,
+    stream_usage: bool = False,
+) -> ChatOpenAI:
     """Create a bounded ChatOpenAI client used for auto and manual /compact summarization."""
     return ChatOpenAI(
         base_url=f"{server_url.rstrip('/')}/v1",
-        api_key="local-no-key-needed",
+        api_key=SecretStr("local-no-key-needed"),
         model=model_name,
         temperature=0.1,
-        max_tokens=SUMMARY_MAX_OUTPUT_TOKENS,
-        extra_body={"top_k": 50, "repeat_penalty": 1.05},
+        max_completion_tokens=SUMMARY_MAX_OUTPUT_TOKENS,
+        stream_usage=stream_usage,
+        http_async_client=http_async_client,
+        extra_body={
+            "top_k": 50,
+            "repeat_penalty": 1.05,
+            "reasoning_budget_tokens": SUMMARY_THINKING_BUDGET,
+            "thinking_budget_tokens": SUMMARY_THINKING_BUDGET,
+        },
     )
 
 
@@ -146,6 +213,8 @@ def build_agent(
     model_name: str = MODEL_NAME,
     checkpointer: Any = None,
     mcp_tools: list[BaseTool] | None = None,
+    http_async_client: httpx.AsyncClient | None = None,
+    stream_usage: bool = False,
 ) -> tuple[Any, ChatOpenAI, list[str]]:
     """Build the LangChain 1.5 agent with built-in + MCP tools, context guards, and HITL."""
     base_url = f"{server_url.rstrip('/')}/v1"
@@ -154,12 +223,19 @@ def build_agent(
 
     llm = ChatOpenAI(
         base_url=base_url,
-        api_key="local-no-key-needed",
+        api_key=SecretStr("local-no-key-needed"),
         model=model_name,
         temperature=0.1,
+        stream_usage=stream_usage,
+        http_async_client=http_async_client,
         extra_body={"top_k": 50, "repeat_penalty": 1.05},
     )
-    summary_llm = _make_summary_llm(server_url, model_name)
+    summary_llm = _make_summary_llm(
+        server_url,
+        model_name,
+        http_async_client=http_async_client,
+        stream_usage=stream_usage,
+    )
 
     summarization = SummarizationMiddleware(
         model=summary_llm,
@@ -182,7 +258,7 @@ def build_agent(
         token_count_method="approximate",
     )
 
-    interrupt_on: dict[str, dict[str, Any]] = {
+    interrupt_on: dict[str, bool | InterruptOnConfig] = {
         "run_shell": {
             "allowed_decisions": ["approve", "edit", "reject"],
             "description": "Shell command execution requires human approval.",
@@ -427,19 +503,23 @@ async def _prompt_for_decisions(interrupts: tuple[Any, ...] | list[Any]) -> list
             if tool_name in {"write_file", "filesystem_write_file", "edit_file"}:
                 console.print(_build_file_approval_panel(tool_name, args))
             else:
-                preview = args.get("command", str(args))
+                preview = str(args.get("command", args))
+                preview_text = Text()
+                preview_text.append(tool_name, style="bold")
+                preview_text.append("\n\n")
+                preview_text.append(preview, style="yellow")
                 console.print(
                     Panel(
-                        f"[bold]{tool_name}[/bold]\n\n[yellow]{preview}[/yellow]",
+                        preview_text,
                         title="Approval Required",
                         border_style="yellow",
                     )
                 )
 
             if "edit" in allowed and tool_name == "run_shell":
-                prompt_text = "[bold yellow]Decision [a]pprove / [e]dit / [r]eject (default: reject): [/bold yellow]"
+                prompt_text = r"[bold yellow]Decision \[a]pprove / \[e]dit / \[r]eject (default: reject): [/bold yellow]"
             else:
-                prompt_text = "[bold yellow]Decision [a]pprove / [r]eject (default: reject): [/bold yellow]"
+                prompt_text = r"[bold yellow]Decision \[a]pprove / \[r]eject (default: reject): [/bold yellow]"
 
             choice = (await _ainput(prompt_text)).strip().lower()
 
@@ -519,7 +599,7 @@ async def _get_thread_messages(agent: Any, thread_id: str) -> list[Any]:
     """Read saved messages for a thread from the async checkpointer."""
     try:
         snapshot = await agent.aget_state({"configurable": {"thread_id": thread_id}})
-    except Exception:
+    except (aiosqlite.Error, RuntimeError, ValueError, KeyError, OSError):
         return []
     values = getattr(snapshot, "values", None) or {}
     return list(values.get("messages", []))
@@ -532,7 +612,7 @@ async def _describe_thread_state(agent: Any, thread_id: str) -> str:
         return "new thread"
 
     approx_tokens = count_tokens_approximately(messages)
-    pct = min(100.0, (approx_tokens / CONTEXT_WINDOW_TOKENS) * 100.0)
+    pct = min(100.0, (approx_tokens / max(1, CONTEXT_WINDOW_TOKENS)) * 100.0)
     last_text = _extract_text(getattr(messages[-1], "content", "")).strip().replace("\n", " ")
     preview = (
         f' — last: "{last_text[:50]}..."'
@@ -547,7 +627,7 @@ async def _print_context_usage(agent: Any, thread_id: str) -> None:
     messages = await _get_thread_messages(agent, thread_id)
     approx_tokens = count_tokens_approximately(messages) if messages else 0
     tool_msgs = sum(1 for msg in messages if isinstance(msg, ToolMessage))
-    pct = min(100.0, (approx_tokens / CONTEXT_WINDOW_TOKENS) * 100.0)
+    pct = min(100.0, (approx_tokens / max(1, CONTEXT_WINDOW_TOKENS)) * 100.0)
     console.print(
         Panel(
             f"Messages: {len(messages)} ({tool_msgs} tool outputs)\n"
@@ -617,7 +697,7 @@ async def compact_thread(
         f"[dim]Compacting {len(to_summarize)} of {len(messages)} messages (~{before_tokens:,} tok)...[/dim]"
     )
     response = await summary_llm.ainvoke([HumanMessage(content=prompt)])
-    summary_text = _extract_text(response.content).strip()
+    summary_text = _extract_text(response.content).strip().translate(_UNICODE_HYPHENS)
     if not summary_text:
         console.print("[bold red]Compaction aborted: model returned an empty summary.[/bold red]")
         return
@@ -687,7 +767,7 @@ async def run_turn(agent: Any, user_input: str, config: dict[str, Any]) -> None:
                                 print()
                                 streaming_assistant = False
                             console.print(
-                                "[dim italic][Context compacted: older messages summarized in SQLite][/dim italic]"
+                                r"[dim italic]\[Context compacted: older messages summarized in SQLite][/dim italic]"
                             )
                         continue
                     for msg in node_update.get("messages", []):
@@ -696,9 +776,9 @@ async def run_turn(agent: Any, user_input: str, config: dict[str, Any]) -> None:
                                 print()
                                 streaming_assistant = False
                             for tc in msg.tool_calls:
-                                console.print(
-                                    f"[bold cyan]Tool ->[/bold cyan] {tc['name']}({tc['args']})"
-                                )
+                                call_line = Text("Tool -> ", style="bold cyan")
+                                call_line.append(f"{tc['name']}({tc['args']})")
+                                console.print(call_line)
                         elif isinstance(msg, ToolMessage):
                             if streaming_assistant:
                                 print()
@@ -706,7 +786,7 @@ async def run_turn(agent: Any, user_input: str, config: dict[str, Any]) -> None:
                             body = _preview_tool_output(_extract_text(msg.content))
                             console.print(
                                 Panel(
-                                    body,
+                                    Text(body),
                                     title=f"Result: {msg.name or 'tool'}",
                                     border_style="dim",
                                 )
@@ -733,9 +813,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Resume the most recently saved thread from SQLite.",
     )
     parser.add_argument(
+        "-w",
+        "--workspace",
+        type=Path,
+        default=None,
+        help="Workspace root directory (default: auto-detect Git root from current directory).",
+    )
+    parser.add_argument(
         "--db",
-        default=DEFAULT_DB_PATH,
-        help=f"SQLite checkpoint database path (default: {DEFAULT_DB_PATH}).",
+        default=None,
+        help="SQLite checkpoint database path (default: $XDG_STATE_HOME/lfm-agent/repos/<slug>-<hash>/checkpoints.sqlite).",
     )
     parser.add_argument(
         "--mcp",
@@ -749,9 +836,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Optional path to a custom mcpServers JSON file.",
     )
     parser.add_argument(
-        "--mcp-compact",
+        "--mcp-full",
         action="store_true",
-        help="Hide filesystem MCP tools that overlap built-in tools to save ~1K prompt tokens.",
+        help="Expose all filesystem MCP tools alongside built-in tools instead of compact mode.",
     )
     return parser.parse_args(argv)
 
@@ -766,109 +853,120 @@ async def async_main(argv: list[str] | None = None) -> None:
         )
         sys.exit(1)
 
-    db_path = Path(args.db).expanduser().resolve()
-    workspace_dir = Path.cwd().resolve()
+    workspace_dir, is_git_repo = detect_workspace(args.workspace)
+    if not workspace_dir.exists() or not workspace_dir.is_dir():
+        console.print(f"[bold red]Workspace directory not found:[/bold red] {workspace_dir}")
+        sys.exit(1)
+
+    db_path = resolve_checkpoint_db(workspace_dir, args.db)
+    mcp_config_path = (
+        args.mcp_config.expanduser().resolve() if args.mcp_config is not None else None
+    )
     enabled_mcp = (
         set()
         if args.mcp.strip().lower() in {"", "none", "off"}
         else {part.strip().lower() for part in args.mcp.split(",") if part.strip()}
     )
 
-    async with open_async_sqlite_checkpointer(db_path) as (conn, checkpointer):
-        async with open_mcp_tools(
-            workspace_dir=workspace_dir,
-            enabled_servers=enabled_mcp,
-            config_path=args.mcp_config,
-            compact_mode=args.mcp_compact,
-        ) as (mcp_tools, connected_mcp, mcp_warnings):
-            for note in mcp_warnings:
-                console.print(f"[yellow]MCP note:[/yellow] {note}")
+    with contextlib.chdir(workspace_dir):
+        async with (
+            open_async_sqlite_checkpointer(db_path) as (conn, checkpointer),
+            open_mcp_tools(
+                workspace_dir=workspace_dir,
+                enabled_servers=enabled_mcp,
+                config_path=mcp_config_path,
+                compact_mode=not args.mcp_full,
+            ) as (mcp_tools, connected_mcp, mcp_warnings),
+        ):
+                for note in mcp_warnings:
+                    console.print(f"[yellow]MCP note:[/yellow] {note}")
 
-            agent, summary_llm, gated_names = build_agent(
-                SERVER_URL,
-                MODEL_NAME,
-                checkpointer=checkpointer,
-                mcp_tools=mcp_tools,
-            )
-
-            if args.thread:
-                thread_id = args.thread.strip()
-            elif args.continue_last:
-                saved = await list_saved_threads(conn, limit=1)
-                thread_id = saved[0][0] if saved else uuid.uuid4().hex[:8]
-            else:
-                thread_id = uuid.uuid4().hex[:8]
-
-            config = {"configurable": {"thread_id": thread_id}}
-            thread_status = await _describe_thread_state(agent, thread_id)
-            mcp_label = ", ".join(connected_mcp) if connected_mcp else "none"
-
-            console.print(
-                Panel(
-                    f"Model: {MODEL_NAME}\n"
-                    f"Server: {SERVER_URL.rstrip('/')}/v1\n"
-                    f"Checkpoint DB: {db_path}\n"
-                    f"Thread: {thread_id} ({thread_status})\n"
-                    f"Tools: {len(TOOLS)} built-in + {len(mcp_tools)} MCP ({mcp_label})\n"
-                    f"Context Guard: prune @ {TOOL_PRUNE_TRIGGER_TOKENS:,} | auto-summarize @ {SUMMARY_TRIGGER_TOKENS:,}\n"
-                    f"HITL Gated: {len(gated_names)} mutating tools (run /tools to inspect)\n"
-                    f"Commands: /compact [focus], /context, /tools, /threads, /resume ID, /delete ID, /reset, /exit",
-                    title="LFM2.5 Local Coding Agent",
-                    border_style="blue",
+                agent, summary_llm, gated_names = build_agent(
+                    SERVER_URL,
+                    MODEL_NAME,
+                    checkpointer=checkpointer,
+                    mcp_tools=mcp_tools,
                 )
-            )
 
-            try:
-                while True:
-                    user_input = (await _ainput("\n[bold white]You>[/bold white] ")).strip()
-                    if not user_input:
-                        continue
+                if args.thread:
+                    thread_id = args.thread.strip()
+                elif args.continue_last:
+                    saved = await list_saved_threads(conn, limit=1)
+                    thread_id = saved[0][0] if saved else uuid.uuid4().hex[:8]
+                else:
+                    thread_id = uuid.uuid4().hex[:8]
 
-                    lower = user_input.lower()
-                    if lower in {"/exit", "exit", "quit"}:
-                        break
-                    if lower == "/context":
-                        await _print_context_usage(agent, thread_id)
-                        continue
-                    if lower == "/tools":
-                        _print_tools_table(TOOLS, mcp_tools, set(gated_names))
-                        continue
-                    if lower == "/compact" or lower.startswith("/compact "):
-                        focus = user_input[len("/compact") :].strip()
-                        await compact_thread(agent, summary_llm, thread_id, focus=focus)
-                        continue
-                    if lower == "/reset":
-                        thread_id = uuid.uuid4().hex[:8]
-                        config = {"configurable": {"thread_id": thread_id}}
-                        console.print(f"[dim]Started new thread: {thread_id}[/dim]")
-                        continue
-                    if lower == "/threads":
-                        await _print_threads_table(conn, thread_id)
-                        continue
-                    if lower.startswith("/resume "):
-                        target_id = user_input.split(maxsplit=1)[1].strip()
-                        if target_id:
-                            thread_id = target_id
+                config = {"configurable": {"thread_id": thread_id}}
+                thread_status = await _describe_thread_state(agent, thread_id)
+                mcp_label = ", ".join(connected_mcp) if connected_mcp else "none"
+
+                console.print(
+                    Panel(
+                        f"Model: {MODEL_NAME}\n"
+                        f"Server: {SERVER_URL.rstrip('/')}/v1\n"
+                        f"Workspace: {workspace_dir} ({'git repo' if is_git_repo else 'directory'})\n"
+                        f"Checkpoint DB: {db_path}\n"
+                        f"Thread: {thread_id} ({thread_status})\n"
+                        f"Tools: {len(TOOLS)} built-in + {len(mcp_tools)} MCP ({mcp_label})\n"
+                        f"Context Guard: prune @ {TOOL_PRUNE_TRIGGER_TOKENS:,} | auto-summarize @ {SUMMARY_TRIGGER_TOKENS:,}\n"
+                        f"HITL Gated: {len(gated_names)} mutating tools (run /tools to inspect)\n"
+                        r"Commands: /compact \[focus], /context, /tools, /threads, /resume ID, /delete ID, /reset, /exit",
+                        title="LFM2.5 Local Coding Agent",
+                        border_style="blue",
+                    )
+                )
+
+                try:
+                    while True:
+                        user_input = (await _ainput("\n[bold white]You>[/bold white] ")).strip()
+                        if not user_input:
+                            continue
+
+                        lower = user_input.lower()
+                        if lower in {"/exit", "exit", "quit"}:
+                            break
+                        if lower == "/context":
+                            await _print_context_usage(agent, thread_id)
+                            continue
+                        if lower == "/tools":
+                            _print_tools_table(TOOLS, mcp_tools, set(gated_names))
+                            continue
+                        if lower == "/compact" or lower.startswith("/compact "):
+                            focus = user_input[len("/compact") :].strip()
+                            await compact_thread(agent, summary_llm, thread_id, focus=focus)
+                            continue
+                        if lower == "/reset":
+                            thread_id = uuid.uuid4().hex[:8]
                             config = {"configurable": {"thread_id": thread_id}}
-                            status = await _describe_thread_state(agent, thread_id)
-                            console.print(
-                                f"[bold cyan]Switched to thread {thread_id}[/bold cyan] ({status})"
-                            )
-                        continue
-                    if lower.startswith("/delete "):
-                        target_id = user_input.split(maxsplit=1)[1].strip()
-                        if target_id:
-                            await checkpointer.adelete_thread(target_id)
-                            console.print(f"[yellow]Deleted thread:[/yellow] {target_id}")
-                            if target_id == thread_id:
-                                thread_id = uuid.uuid4().hex[:8]
+                            console.print(f"[dim]Started new thread: {thread_id}[/dim]")
+                            continue
+                        if lower == "/threads":
+                            await _print_threads_table(conn, thread_id)
+                            continue
+                        if lower.startswith("/resume "):
+                            target_id = user_input.split(maxsplit=1)[1].strip()
+                            if target_id:
+                                thread_id = target_id
                                 config = {"configurable": {"thread_id": thread_id}}
-                                console.print(f"[dim]Active thread rotated to: {thread_id}[/dim]")
-                        continue
+                                status = await _describe_thread_state(agent, thread_id)
+                                console.print(
+                                    f"[bold cyan]Switched to thread {thread_id}[/bold cyan] ({status})"
+                                )
+                            continue
+                        if lower.startswith("/delete "):
+                            target_id = user_input.split(maxsplit=1)[1].strip()
+                            if target_id:
+                                await checkpointer.adelete_thread(target_id)
+                                console.print(f"[yellow]Deleted thread:[/yellow] {target_id}")
+                                if target_id == thread_id:
+                                    thread_id = uuid.uuid4().hex[:8]
+                                    config = {"configurable": {"thread_id": thread_id}}
+                                    console.print(f"[dim]Active thread rotated to: {thread_id}[/dim]")
+                            continue
 
-                    await run_turn(agent, user_input, config)
-            except (KeyboardInterrupt, EOFError):
-                console.print("\nExiting.")
+                        await run_turn(agent, user_input, config)
+                except (KeyboardInterrupt, EOFError):
+                    console.print("\nExiting.")
 
 
 def main(argv: list[str] | None = None) -> None:
