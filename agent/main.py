@@ -1,0 +1,882 @@
+"""Interactive local coding agent CLI backed by LFM2.5-24B-A2B on llama-server."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import contextlib
+import difflib
+import os
+import sys
+import uuid
+from collections.abc import AsyncIterator
+from pathlib import Path
+from typing import Any
+
+import aiosqlite
+import httpx
+from langchain.agents import create_agent
+from langchain.agents.middleware import (
+    ClearToolUsesEdit,
+    ContextEditingMiddleware,
+    HumanInTheLoopMiddleware,
+    SummarizationMiddleware,
+)
+from langchain_core.messages import (
+    AIMessage,
+    AIMessageChunk,
+    HumanMessage,
+    RemoveMessage,
+    ToolMessage,
+    get_buffer_string,
+)
+from langchain_core.messages.utils import count_tokens_approximately
+from langchain_core.tools import BaseTool
+from langchain_openai import ChatOpenAI
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+from langgraph.graph.message import REMOVE_ALL_MESSAGES
+from langgraph.types import Command
+from rich.console import Console, Group
+from rich.panel import Panel
+from rich.table import Table
+from rich.text import Text
+
+from agent.mcp_client import is_mutating_mcp_tool, open_mcp_tools
+from agent.tools import TOOLS
+
+SERVER_URL = os.getenv("LFM_SERVER_URL", "http://127.0.0.1:8080")
+MODEL_NAME = os.getenv("LFM_MODEL_NAME", "LFM2.5-24B-A2B-QAD-Q2_K_L")
+DEFAULT_DB_PATH = os.getenv("LFM_CHECKPOINT_DB", ".lfm_agent/checkpoints.sqlite")
+
+# Context budget for LFM2.5-24B-A2B at llama-server -c 32768 (overridable via env)
+CONTEXT_WINDOW_TOKENS = int(os.getenv("LFM_CONTEXT_LIMIT", "32768"))
+TOOL_PRUNE_TRIGGER_TOKENS = int(os.getenv("LFM_TOOL_PRUNE_TOKENS", "16000"))
+TOOL_PRUNE_MIN_RECLAIM = int(os.getenv("LFM_TOOL_PRUNE_RECLAIM", "4000"))
+TOOL_PRUNE_KEEP_RECENT = int(os.getenv("LFM_TOOL_PRUNE_KEEP", "4"))
+SUMMARY_TRIGGER_TOKENS = int(os.getenv("LFM_SUMMARY_TRIGGER_TOKENS", "22000"))
+SUMMARY_KEEP_TOKENS = int(os.getenv("LFM_SUMMARY_KEEP_TOKENS", "6000"))
+SUMMARY_INPUT_TRIM_TOKENS = int(os.getenv("LFM_SUMMARY_INPUT_TRIM", "10000"))
+SUMMARY_MAX_OUTPUT_TOKENS = int(os.getenv("LFM_SUMMARY_MAX_TOKENS", "2048"))
+MANUAL_COMPACT_KEEP_TOKENS = int(os.getenv("LFM_COMPACT_KEEP_TOKENS", "2000"))
+
+UI_TOOL_PREVIEW_LINES = 20
+UI_TOOL_PREVIEW_CHARS = 1200
+UI_DIFF_MAX_LINES = 80
+
+SYSTEM_PROMPT = (
+    "You are a concise, accurate local coding agent running on Fedora Linux. "
+    "Use search_files, list_files, and git_* MCP tools to inspect the repo before editing. "
+    "Prefer built-in read_file, edit_file, and write_file for code edits unless a specialized MCP tool is needed. "
+    "Output tool calls as valid JSON objects. "
+    "Keep final responses direct and grounded in tool output."
+)
+
+CODING_SUMMARY_PROMPT = (
+    "Compact the coding session history below into a concise handoff summary under 350 words.\n"
+    "Preserve exact details needed to continue work without re-reading everything:\n"
+    "- User goals, constraints, and explicit facts/codenames\n"
+    "- Exact file paths inspected, created, or modified (and key symbol/line details)\n"
+    "- Git state, shell commands run, pass/fail outcomes, and error messages\n"
+    "- Open bugs, pending steps, or user rejections\n"
+    "Omit raw file dumps and filler.\n\n"
+    "Messages to summarize:\n{messages}\n"
+)
+
+console = Console()
+
+
+def check_server_health(server_url: str = SERVER_URL) -> bool:
+    """Verify llama-server is reachable and reports a healthy status."""
+    health_url = f"{server_url.rstrip('/')}/health"
+    try:
+        resp = httpx.get(health_url, timeout=3.0)
+        return resp.status_code == 200
+    except httpx.HTTPError:
+        return False
+
+
+@contextlib.asynccontextmanager
+async def open_async_sqlite_checkpointer(
+    db_path: Path,
+) -> AsyncIterator[tuple[aiosqlite.Connection, AsyncSqliteSaver]]:
+    """Open a WAL-mode aiosqlite connection and initialized AsyncSqliteSaver."""
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    async with aiosqlite.connect(str(db_path)) as conn:
+        await conn.execute("PRAGMA journal_mode=WAL;")
+        await conn.commit()
+        saver = AsyncSqliteSaver(conn)
+        await saver.setup()
+        yield conn, saver
+
+
+async def list_saved_threads(
+    conn: aiosqlite.Connection,
+    limit: int = 15,
+) -> list[tuple[str, int, str]]:
+    """Return recent (thread_id, checkpoint_count, latest_checkpoint_id) rows from SQLite."""
+    async with conn.execute(
+        """
+        SELECT thread_id, COUNT(*) AS checkpoint_count, MAX(checkpoint_id) AS latest_cp
+        FROM checkpoints
+        GROUP BY thread_id
+        ORDER BY latest_cp DESC
+        LIMIT ?
+        """,
+        (limit,),
+    ) as cursor:
+        rows = await cursor.fetchall()
+    return [(str(tid), int(count), str(latest)) for tid, count, latest in rows]
+
+
+def _make_summary_llm(server_url: str, model_name: str) -> ChatOpenAI:
+    """Create a bounded ChatOpenAI client used for auto and manual /compact summarization."""
+    return ChatOpenAI(
+        base_url=f"{server_url.rstrip('/')}/v1",
+        api_key="local-no-key-needed",
+        model=model_name,
+        temperature=0.1,
+        max_tokens=SUMMARY_MAX_OUTPUT_TOKENS,
+        extra_body={"top_k": 50, "repeat_penalty": 1.05},
+    )
+
+
+def build_agent(
+    server_url: str = SERVER_URL,
+    model_name: str = MODEL_NAME,
+    checkpointer: Any = None,
+    mcp_tools: list[BaseTool] | None = None,
+) -> tuple[Any, ChatOpenAI, list[str]]:
+    """Build the LangChain 1.5 agent with built-in + MCP tools, context guards, and HITL."""
+    base_url = f"{server_url.rstrip('/')}/v1"
+    extra_tools = list(mcp_tools or [])
+    all_tools: list[BaseTool] = [*TOOLS, *extra_tools]
+
+    llm = ChatOpenAI(
+        base_url=base_url,
+        api_key="local-no-key-needed",
+        model=model_name,
+        temperature=0.1,
+        extra_body={"top_k": 50, "repeat_penalty": 1.05},
+    )
+    summary_llm = _make_summary_llm(server_url, model_name)
+
+    summarization = SummarizationMiddleware(
+        model=summary_llm,
+        trigger=("tokens", SUMMARY_TRIGGER_TOKENS),
+        keep=("tokens", SUMMARY_KEEP_TOKENS),
+        summary_prompt=CODING_SUMMARY_PROMPT,
+        trim_tokens_to_summarize=SUMMARY_INPUT_TRIM_TOKENS,
+    )
+
+    context_editing = ContextEditingMiddleware(
+        edits=[
+            ClearToolUsesEdit(
+                trigger=TOOL_PRUNE_TRIGGER_TOKENS,
+                clear_at_least=TOOL_PRUNE_MIN_RECLAIM,
+                keep=TOOL_PRUNE_KEEP_RECENT,
+                clear_tool_inputs=False,
+                placeholder="[older tool output cleared to save context]",
+            )
+        ],
+        token_count_method="approximate",
+    )
+
+    interrupt_on: dict[str, dict[str, Any]] = {
+        "run_shell": {
+            "allowed_decisions": ["approve", "edit", "reject"],
+            "description": "Shell command execution requires human approval.",
+        },
+        "write_file": {
+            "allowed_decisions": ["approve", "reject"],
+            "description": "Creating or overwriting a file requires human approval.",
+        },
+        "edit_file": {
+            "allowed_decisions": ["approve", "reject"],
+            "description": "Editing an existing file requires human approval.",
+        },
+    }
+
+    for tool in extra_tools:
+        if is_mutating_mcp_tool(tool):
+            interrupt_on[tool.name] = {
+                "allowed_decisions": ["approve", "reject"],
+                "description": f"Mutating MCP tool '{tool.name}' requires human approval.",
+            }
+
+    hitl = HumanInTheLoopMiddleware(interrupt_on=interrupt_on)
+
+    agent = create_agent(
+        model=llm,
+        tools=all_tools,
+        system_prompt=SYSTEM_PROMPT,
+        checkpointer=checkpointer if checkpointer is not None else InMemorySaver(),
+        middleware=[summarization, context_editing, hitl],
+    )
+    return agent, summary_llm, sorted(interrupt_on.keys())
+
+
+def _extract_text(content: Any) -> str:
+    """Normalize string or content-block message payloads into plain text."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict) and item.get("type") == "text":
+                parts.append(str(item.get("text", "")))
+        return "".join(parts)
+    return ""
+
+
+def _preview_tool_output(text: str) -> str:
+    """Bound tool output displayed in the terminal UI without altering model state."""
+    lines = text.splitlines()
+    clipped = False
+    if len(lines) > UI_TOOL_PREVIEW_LINES:
+        text = "\n".join(lines[:UI_TOOL_PREVIEW_LINES])
+        clipped = True
+    if len(text) > UI_TOOL_PREVIEW_CHARS:
+        text = text[:UI_TOOL_PREVIEW_CHARS]
+        clipped = True
+    return f"{text}\n... (truncated in UI)" if clipped else text
+
+
+def _style_unified_diff(diff_lines: list[str]) -> tuple[Text, int, int]:
+    """Colorize unified diff lines with Rich Text and return (renderable, added, removed)."""
+    added = sum(1 for line in diff_lines if line.startswith("+") and not line.startswith("+++"))
+    removed = sum(1 for line in diff_lines if line.startswith("-") and not line.startswith("---"))
+
+    styled = Text()
+    visible = diff_lines[:UI_DIFF_MAX_LINES]
+    for idx, line in enumerate(visible):
+        if idx > 0:
+            styled.append("\n")
+        if line.startswith(("---", "+++")):
+            styled.append(line, style="bold white")
+        elif line.startswith("@@"):
+            styled.append(line, style="bold cyan")
+        elif line.startswith("+"):
+            styled.append(line, style="green")
+        elif line.startswith("-"):
+            styled.append(line, style="red")
+        else:
+            styled.append(line, style="dim")
+
+    remaining = len(diff_lines) - len(visible)
+    if remaining > 0:
+        styled.append(f"\n... ({remaining} more diff lines omitted)", style="dim italic")
+
+    return styled, added, removed
+
+
+def _build_file_approval_panel(tool_name: str, args: dict[str, Any]) -> Panel:
+    """Build a Rich Panel with a colored unified diff preview for write/edit file tools."""
+    raw_path = str(args.get("path", ""))
+    target = Path(raw_path).expanduser().resolve() if raw_path else None
+    warning: str | None = None
+    status_label = ""
+    diff_lines: list[str] = []
+
+    is_write = tool_name in {"write_file", "filesystem_write_file"}
+    is_edit = tool_name == "edit_file"
+
+    if is_write:
+        new_content = str(args.get("content", ""))
+        if target and target.exists() and target.is_file():
+            old_content = target.read_text(encoding="utf-8", errors="replace")
+            status_label = "overwrite existing file"
+            diff_lines = list(
+                difflib.unified_diff(
+                    old_content.splitlines(),
+                    new_content.splitlines(),
+                    fromfile=f"a/{raw_path}",
+                    tofile=f"b/{raw_path}",
+                    lineterm="",
+                    n=3,
+                )
+            )
+            if not diff_lines and old_content != new_content:
+                warning = "Only trailing newline differs from existing file."
+        elif target and target.exists() and target.is_dir():
+            status_label = "invalid target"
+            warning = f"Target is a directory: {raw_path} (approving will fail)."
+        else:
+            status_label = "new file"
+            diff_lines = list(
+                difflib.unified_diff(
+                    [],
+                    new_content.splitlines(),
+                    fromfile="/dev/null",
+                    tofile=f"b/{raw_path}",
+                    lineterm="",
+                    n=3,
+                )
+            )
+
+    elif is_edit:
+        old_text = str(args.get("old_text", ""))
+        new_text = str(args.get("new_text", ""))
+        if not target or not target.exists():
+            status_label = "missing file"
+            warning = f"File not found: {raw_path} (approving will return an error)."
+            diff_lines = list(
+                difflib.unified_diff(
+                    old_text.splitlines(),
+                    new_text.splitlines(),
+                    fromfile="proposed old_text",
+                    tofile="proposed new_text",
+                    lineterm="",
+                    n=3,
+                )
+            )
+        elif not target.is_file():
+            status_label = "invalid target"
+            warning = f"Not a regular file: {raw_path} (approving will return an error)."
+        else:
+            original = target.read_text(encoding="utf-8", errors="replace")
+            occurrences = original.count(old_text) if old_text else 0
+            if occurrences == 1:
+                status_label = "1 exact match"
+                updated = original.replace(old_text, new_text, 1)
+                diff_lines = list(
+                    difflib.unified_diff(
+                        original.splitlines(),
+                        updated.splitlines(),
+                        fromfile=f"a/{raw_path}",
+                        tofile=f"b/{raw_path}",
+                        lineterm="",
+                        n=3,
+                    )
+                )
+                if not diff_lines and original != updated:
+                    warning = "Only trailing newline differs after replacement."
+            else:
+                status_label = f"{occurrences} matches"
+                warning = (
+                    f"old_text matched {occurrences} times in {raw_path} "
+                    "(edit_file requires exactly 1 match; approving will return an error)."
+                )
+                diff_lines = list(
+                    difflib.unified_diff(
+                        old_text.splitlines(),
+                        new_text.splitlines(),
+                        fromfile="proposed old_text",
+                        tofile="proposed new_text",
+                        lineterm="",
+                        n=3,
+                    )
+                )
+
+    header = Text()
+    header.append(tool_name, style="bold yellow")
+    header.append(" -> ", style="dim")
+    header.append(raw_path or "(missing path)", style="bold white")
+    if status_label:
+        header.append(f"  [{status_label}]", style="dim")
+
+    body_parts: list[Any] = [header]
+    if warning:
+        body_parts.append(Text(f"Warning: {warning}", style="bold red"))
+
+    if diff_lines:
+        diff_renderable, added, removed = _style_unified_diff(diff_lines)
+        summary = Text()
+        summary.append(f"+{added}", style="bold green")
+        summary.append(" / ", style="dim")
+        summary.append(f"-{removed}", style="bold red")
+        body_parts.append(summary)
+        body_parts.append(Text(""))
+        body_parts.append(diff_renderable)
+    elif not warning:
+        body_parts.append(Text("(no content changes)", style="dim italic"))
+
+    return Panel(
+        Group(*body_parts),
+        title="Approval Required — File Diff",
+        border_style="yellow",
+    )
+
+
+async def _ainput(prompt: str) -> str:
+    """Read terminal input in a worker thread without blocking the asyncio loop."""
+    return await asyncio.to_thread(console.input, prompt)
+
+
+async def _prompt_for_decisions(interrupts: tuple[Any, ...] | list[Any]) -> list[dict[str, Any]]:
+    """Collect approve/edit/reject decisions for every gated built-in or MCP tool call."""
+    decisions: list[dict[str, Any]] = []
+
+    for intr in interrupts:
+        payload = getattr(intr, "value", intr)
+        actions = payload.get("action_requests", []) if isinstance(payload, dict) else []
+        review_configs = payload.get("review_configs", []) if isinstance(payload, dict) else []
+
+        for idx, action in enumerate(actions):
+            tool_name = action.get("name", "unknown_tool")
+            args = dict(action.get("args") or {})
+
+            cfg = review_configs[idx] if idx < len(review_configs) else {}
+            allowed = set(
+                cfg.get("allowed_decisions")
+                or (["approve", "edit", "reject"] if tool_name == "run_shell" else ["approve", "reject"])
+            )
+
+            if tool_name in {"write_file", "filesystem_write_file", "edit_file"}:
+                console.print(_build_file_approval_panel(tool_name, args))
+            else:
+                preview = args.get("command", str(args))
+                console.print(
+                    Panel(
+                        f"[bold]{tool_name}[/bold]\n\n[yellow]{preview}[/yellow]",
+                        title="Approval Required",
+                        border_style="yellow",
+                    )
+                )
+
+            if "edit" in allowed and tool_name == "run_shell":
+                prompt_text = "[bold yellow]Decision [a]pprove / [e]dit / [r]eject (default: reject): [/bold yellow]"
+            else:
+                prompt_text = "[bold yellow]Decision [a]pprove / [r]eject (default: reject): [/bold yellow]"
+
+            choice = (await _ainput(prompt_text)).strip().lower()
+
+            if choice in {"a", "approve", "y", "yes"}:
+                decisions.append({"type": "approve"})
+            elif choice in {"e", "edit"} and "edit" in allowed and tool_name == "run_shell":
+                new_cmd = (await _ainput("[bold cyan]Edited command: [/bold cyan]")).strip()
+                if not new_cmd:
+                    decisions.append(
+                        {
+                            "type": "reject",
+                            "message": "User cancelled edit; do not run this shell command.",
+                        }
+                    )
+                else:
+                    edited_args = {**args, "command": new_cmd}
+                    decisions.append(
+                        {
+                            "type": "edit",
+                            "edited_action": {"name": tool_name, "args": edited_args},
+                        }
+                    )
+            else:
+                reason = (
+                    await _ainput("[dim]Optional rejection note (Enter to skip): [/dim]")
+                ).strip()
+                decisions.append(
+                    {
+                        "type": "reject",
+                        "message": reason
+                        or f"User rejected {tool_name}. Do not retry this action without asking.",
+                    }
+                )
+
+    return decisions
+
+
+async def _print_threads_table(conn: aiosqlite.Connection, active_thread: str) -> None:
+    """Display saved SQLite threads in a compact Rich table."""
+    rows = await list_saved_threads(conn)
+    if not rows:
+        console.print("[dim]No saved threads yet.[/dim]")
+        return
+
+    table = Table(title="Saved SQLite Threads", border_style="blue")
+    table.add_column("Thread ID", style="bold cyan")
+    table.add_column("Checkpoints", justify="right")
+    table.add_column("Latest Checkpoint", style="dim")
+    table.add_column("Status")
+
+    for tid, count, latest_cp in rows:
+        status = "[bold green]active[/bold green]" if tid == active_thread else ""
+        table.add_row(tid, str(count), latest_cp[:18], status)
+
+    console.print(table)
+
+
+def _print_tools_table(builtin_tools: list[BaseTool], mcp_tools: list[BaseTool], gated: set[str]) -> None:
+    """Show loaded built-in and MCP tools along with HITL approval status."""
+    table = Table(title="Active Agent Tools", border_style="cyan")
+    table.add_column("Tool Name", style="bold white")
+    table.add_column("Source", style="cyan")
+    table.add_column("HITL Gate")
+
+    for t in builtin_tools:
+        gate = "[yellow]approval[/yellow]" if t.name in gated else "[dim]auto[/dim]"
+        table.add_row(t.name, "built-in", gate)
+    for t in mcp_tools:
+        source = t.name.split("_", 1)[0] if "_" in t.name else "mcp"
+        gate = "[yellow]approval[/yellow]" if t.name in gated else "[dim]auto[/dim]"
+        table.add_row(t.name, f"mcp:{source}", gate)
+
+    console.print(table)
+
+
+async def _get_thread_messages(agent: Any, thread_id: str) -> list[Any]:
+    """Read saved messages for a thread from the async checkpointer."""
+    try:
+        snapshot = await agent.aget_state({"configurable": {"thread_id": thread_id}})
+    except Exception:
+        return []
+    values = getattr(snapshot, "values", None) or {}
+    return list(values.get("messages", []))
+
+
+async def _describe_thread_state(agent: Any, thread_id: str) -> str:
+    """Return a short status summary including approximate token count."""
+    messages = await _get_thread_messages(agent, thread_id)
+    if not messages:
+        return "new thread"
+
+    approx_tokens = count_tokens_approximately(messages)
+    pct = min(100.0, (approx_tokens / CONTEXT_WINDOW_TOKENS) * 100.0)
+    last_text = _extract_text(getattr(messages[-1], "content", "")).strip().replace("\n", " ")
+    preview = (
+        f' — last: "{last_text[:50]}..."'
+        if len(last_text) > 50
+        else (f' — last: "{last_text}"' if last_text else "")
+    )
+    return f"{len(messages)} msgs, ~{approx_tokens:,} tok ({pct:.0f}% of 32K){preview}"
+
+
+async def _print_context_usage(agent: Any, thread_id: str) -> None:
+    """Print detailed approximate token usage for the active thread."""
+    messages = await _get_thread_messages(agent, thread_id)
+    approx_tokens = count_tokens_approximately(messages) if messages else 0
+    tool_msgs = sum(1 for msg in messages if isinstance(msg, ToolMessage))
+    pct = min(100.0, (approx_tokens / CONTEXT_WINDOW_TOKENS) * 100.0)
+    console.print(
+        Panel(
+            f"Messages: {len(messages)} ({tool_msgs} tool outputs)\n"
+            f"Approx history tokens: ~{approx_tokens:,} / {CONTEXT_WINDOW_TOKENS:,} ({pct:.1f}%)\n"
+            f"Auto tool pruning: {TOOL_PRUNE_TRIGGER_TOKENS:,} tok (keep last {TOOL_PRUNE_KEEP_RECENT} outputs)\n"
+            f"Auto summarization: {SUMMARY_TRIGGER_TOKENS:,} tok (keep last {SUMMARY_KEEP_TOKENS:,} tok)\n"
+            f"Manual compaction: /compact [optional focus] (keeps last ~{MANUAL_COMPACT_KEEP_TOKENS:,} tok)",
+            title=f"Context Budget — Thread {thread_id}",
+            border_style="cyan",
+        )
+    )
+
+
+def _find_safe_compact_split(messages: list[Any], keep_tokens: int) -> int:
+    """Return an index splitting messages into (to_summarize, to_keep) without orphaning ToolMessages."""
+    if len(messages) <= 2:
+        return 0
+
+    # Walk backward from the tail until keep_tokens is reached, stopping only on a HumanMessage boundary
+    tail_tokens = 0
+    best_human_idx: int | None = None
+
+    for idx in range(len(messages) - 1, 0, -1):
+        msg = messages[idx]
+        tail_tokens += count_tokens_approximately([msg])
+        if isinstance(msg, HumanMessage):
+            best_human_idx = idx
+            if tail_tokens >= keep_tokens:
+                return idx
+
+    # If the thread has only one user turn (or short tail), compact everything into a clean summary
+    return best_human_idx if best_human_idx is not None else len(messages)
+
+
+async def compact_thread(
+    agent: Any,
+    summary_llm: ChatOpenAI,
+    thread_id: str,
+    focus: str = "",
+) -> None:
+    """Manually summarize older messages and rewrite the SQLite checkpoint cleanly."""
+    config = {"configurable": {"thread_id": thread_id}}
+    messages = await _get_thread_messages(agent, thread_id)
+    if len(messages) < 2:
+        console.print("[dim]Nothing to compact yet (fewer than 2 messages in thread).[/dim]")
+        return
+
+    before_tokens = count_tokens_approximately(messages)
+    split_idx = _find_safe_compact_split(messages, keep_tokens=MANUAL_COMPACT_KEEP_TOKENS)
+    if split_idx <= 0:
+        split_idx = len(messages)
+
+    to_summarize = messages[:split_idx]
+    to_keep = messages[split_idx:]
+
+    # Clamp transcript input to fit comfortably inside 32K prefill budget
+    formatted = get_buffer_string(to_summarize)
+    max_chars = SUMMARY_INPUT_TRIM_TOKENS * 4
+    if len(formatted) > max_chars:
+        formatted = "... [earlier content omitted]\n" + formatted[-max_chars:]
+
+    prompt = CODING_SUMMARY_PROMPT.format(messages=formatted)
+    if focus.strip():
+        prompt += f"\nExtra focus requested by user: {focus.strip()}\n"
+
+    console.print(
+        f"[dim]Compacting {len(to_summarize)} of {len(messages)} messages (~{before_tokens:,} tok)...[/dim]"
+    )
+    response = await summary_llm.ainvoke([HumanMessage(content=prompt)])
+    summary_text = _extract_text(response.content).strip()
+    if not summary_text:
+        console.print("[bold red]Compaction aborted: model returned an empty summary.[/bold red]")
+        return
+
+    summary_msg = HumanMessage(
+        content=f"[Compacted session summary]\n{summary_text}",
+    )
+    new_messages = [summary_msg, *to_keep]
+
+    await agent.aupdate_state(
+        config,
+        {"messages": [RemoveMessage(id=REMOVE_ALL_MESSAGES), *new_messages]},
+    )
+
+    after_tokens = count_tokens_approximately(new_messages)
+    console.print(
+        Panel(
+            f"{summary_text}\n\n"
+            f"[dim]Messages: {len(messages)} -> {len(new_messages)} | "
+            f"Approx tokens: ~{before_tokens:,} -> ~{after_tokens:,}[/dim]",
+            title=f"Thread {thread_id} Compacted",
+            border_style="green",
+        )
+    )
+
+
+async def run_turn(agent: Any, user_input: str, config: dict[str, Any]) -> None:
+    """Stream a single user turn asynchronously, pausing cleanly on HITL approvals."""
+    stream_input: Any = {"messages": [{"role": "user", "content": user_input}]}
+
+    while True:
+        pending_interrupts = None
+        streaming_assistant = False
+
+        async for mode, data in agent.astream(
+            stream_input,
+            config=config,
+            stream_mode=["messages", "updates"],
+        ):
+            if mode == "messages":
+                msg_chunk, metadata = data
+                if isinstance(msg_chunk, AIMessageChunk):
+                    node_name = metadata.get("langgraph_node", "") if isinstance(metadata, dict) else ""
+                    if node_name and node_name != "model":
+                        continue
+                    token = _extract_text(msg_chunk.content)
+                    if token:
+                        if not streaming_assistant:
+                            console.print("\n[bold green]Assistant>[/bold green] ", end="")
+                            streaming_assistant = True
+                        print(token, end="", flush=True)
+
+            elif mode == "updates" and isinstance(data, dict):
+                if "__interrupt__" in data:
+                    if streaming_assistant:
+                        print()
+                        streaming_assistant = False
+                    pending_interrupts = data["__interrupt__"]
+                    continue
+
+                for node_name, node_update in data.items():
+                    if not isinstance(node_update, dict):
+                        continue
+                    if "summarization" in node_name.lower():
+                        if node_update.get("messages"):
+                            if streaming_assistant:
+                                print()
+                                streaming_assistant = False
+                            console.print(
+                                "[dim italic][Context compacted: older messages summarized in SQLite][/dim italic]"
+                            )
+                        continue
+                    for msg in node_update.get("messages", []):
+                        if isinstance(msg, AIMessage) and msg.tool_calls:
+                            if streaming_assistant:
+                                print()
+                                streaming_assistant = False
+                            for tc in msg.tool_calls:
+                                console.print(
+                                    f"[bold cyan]Tool ->[/bold cyan] {tc['name']}({tc['args']})"
+                                )
+                        elif isinstance(msg, ToolMessage):
+                            if streaming_assistant:
+                                print()
+                                streaming_assistant = False
+                            body = _preview_tool_output(_extract_text(msg.content))
+                            console.print(
+                                Panel(
+                                    body,
+                                    title=f"Result: {msg.name or 'tool'}",
+                                    border_style="dim",
+                                )
+                            )
+
+        if streaming_assistant:
+            print()
+
+        if not pending_interrupts:
+            break
+
+        decisions = await _prompt_for_decisions(pending_interrupts)
+        stream_input = Command(resume={"decisions": decisions})
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="LFM2.5 Local Coding Agent CLI")
+    parser.add_argument("-t", "--thread", help="Open or resume a specific thread ID.")
+    parser.add_argument(
+        "-c",
+        "--continue",
+        dest="continue_last",
+        action="store_true",
+        help="Resume the most recently saved thread from SQLite.",
+    )
+    parser.add_argument(
+        "--db",
+        default=DEFAULT_DB_PATH,
+        help=f"SQLite checkpoint database path (default: {DEFAULT_DB_PATH}).",
+    )
+    parser.add_argument(
+        "--mcp",
+        default="git,filesystem",
+        help="Comma-separated local MCP servers to enable (default: git,filesystem; use 'none' to disable).",
+    )
+    parser.add_argument(
+        "--mcp-config",
+        type=Path,
+        default=None,
+        help="Optional path to a custom mcpServers JSON file.",
+    )
+    parser.add_argument(
+        "--mcp-compact",
+        action="store_true",
+        help="Hide filesystem MCP tools that overlap built-in tools to save ~1K prompt tokens.",
+    )
+    return parser.parse_args(argv)
+
+
+async def async_main(argv: list[str] | None = None) -> None:
+    args = parse_args(argv)
+
+    if not check_server_health(SERVER_URL):
+        console.print(
+            f"[bold red]llama-server is not reachable at {SERVER_URL}/health.[/bold red]\n"
+            "Start it first in another terminal:\n  ./scripts/start_server.sh"
+        )
+        sys.exit(1)
+
+    db_path = Path(args.db).expanduser().resolve()
+    workspace_dir = Path.cwd().resolve()
+    enabled_mcp = (
+        set()
+        if args.mcp.strip().lower() in {"", "none", "off"}
+        else {part.strip().lower() for part in args.mcp.split(",") if part.strip()}
+    )
+
+    async with open_async_sqlite_checkpointer(db_path) as (conn, checkpointer):
+        async with open_mcp_tools(
+            workspace_dir=workspace_dir,
+            enabled_servers=enabled_mcp,
+            config_path=args.mcp_config,
+            compact_mode=args.mcp_compact,
+        ) as (mcp_tools, connected_mcp, mcp_warnings):
+            for note in mcp_warnings:
+                console.print(f"[yellow]MCP note:[/yellow] {note}")
+
+            agent, summary_llm, gated_names = build_agent(
+                SERVER_URL,
+                MODEL_NAME,
+                checkpointer=checkpointer,
+                mcp_tools=mcp_tools,
+            )
+
+            if args.thread:
+                thread_id = args.thread.strip()
+            elif args.continue_last:
+                saved = await list_saved_threads(conn, limit=1)
+                thread_id = saved[0][0] if saved else uuid.uuid4().hex[:8]
+            else:
+                thread_id = uuid.uuid4().hex[:8]
+
+            config = {"configurable": {"thread_id": thread_id}}
+            thread_status = await _describe_thread_state(agent, thread_id)
+            mcp_label = ", ".join(connected_mcp) if connected_mcp else "none"
+
+            console.print(
+                Panel(
+                    f"Model: {MODEL_NAME}\n"
+                    f"Server: {SERVER_URL.rstrip('/')}/v1\n"
+                    f"Checkpoint DB: {db_path}\n"
+                    f"Thread: {thread_id} ({thread_status})\n"
+                    f"Tools: {len(TOOLS)} built-in + {len(mcp_tools)} MCP ({mcp_label})\n"
+                    f"Context Guard: prune @ {TOOL_PRUNE_TRIGGER_TOKENS:,} | auto-summarize @ {SUMMARY_TRIGGER_TOKENS:,}\n"
+                    f"HITL Gated: {len(gated_names)} mutating tools (run /tools to inspect)\n"
+                    f"Commands: /compact [focus], /context, /tools, /threads, /resume ID, /delete ID, /reset, /exit",
+                    title="LFM2.5 Local Coding Agent",
+                    border_style="blue",
+                )
+            )
+
+            try:
+                while True:
+                    user_input = (await _ainput("\n[bold white]You>[/bold white] ")).strip()
+                    if not user_input:
+                        continue
+
+                    lower = user_input.lower()
+                    if lower in {"/exit", "exit", "quit"}:
+                        break
+                    if lower == "/context":
+                        await _print_context_usage(agent, thread_id)
+                        continue
+                    if lower == "/tools":
+                        _print_tools_table(TOOLS, mcp_tools, set(gated_names))
+                        continue
+                    if lower == "/compact" or lower.startswith("/compact "):
+                        focus = user_input[len("/compact") :].strip()
+                        await compact_thread(agent, summary_llm, thread_id, focus=focus)
+                        continue
+                    if lower == "/reset":
+                        thread_id = uuid.uuid4().hex[:8]
+                        config = {"configurable": {"thread_id": thread_id}}
+                        console.print(f"[dim]Started new thread: {thread_id}[/dim]")
+                        continue
+                    if lower == "/threads":
+                        await _print_threads_table(conn, thread_id)
+                        continue
+                    if lower.startswith("/resume "):
+                        target_id = user_input.split(maxsplit=1)[1].strip()
+                        if target_id:
+                            thread_id = target_id
+                            config = {"configurable": {"thread_id": thread_id}}
+                            status = await _describe_thread_state(agent, thread_id)
+                            console.print(
+                                f"[bold cyan]Switched to thread {thread_id}[/bold cyan] ({status})"
+                            )
+                        continue
+                    if lower.startswith("/delete "):
+                        target_id = user_input.split(maxsplit=1)[1].strip()
+                        if target_id:
+                            await checkpointer.adelete_thread(target_id)
+                            console.print(f"[yellow]Deleted thread:[/yellow] {target_id}")
+                            if target_id == thread_id:
+                                thread_id = uuid.uuid4().hex[:8]
+                                config = {"configurable": {"thread_id": thread_id}}
+                                console.print(f"[dim]Active thread rotated to: {thread_id}[/dim]")
+                        continue
+
+                    await run_turn(agent, user_input, config)
+            except (KeyboardInterrupt, EOFError):
+                console.print("\nExiting.")
+
+
+def main(argv: list[str] | None = None) -> None:
+    try:
+        asyncio.run(async_main(argv))
+    except KeyboardInterrupt:
+        console.print("\nExiting.")
+
+
+if __name__ == "__main__":
+    main()

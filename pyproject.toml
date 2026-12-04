@@ -1,0 +1,23 @@
+[project]
+name = "lfm-coding-agent"
+version = "0.1.0"
+description = "Local AI coding agent powered by LFM2.5-24B-A2B on AMD Radeon 780M (Vulkan RADV) and LangChain 1.x"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "langchain[mcp]>=1.5.0",
+    "langchain-openai",
+    "langgraph",
+    "langgraph-checkpoint-sqlite>=3.0.0",
+    "aiosqlite>=0.20.0",
+    "mcp-server-git",
+    "httpx",
+    "rich",
+]
+
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["agent*"]
