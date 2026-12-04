@@ -15,6 +15,13 @@ dependencies = [
     "rich",
 ]
 
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.8",
+    "mypy>=1.13",
+]
+
 [project.scripts]
 lfm-agent = "agent.main:main"
 lfm-benchmark = "agent.benchmark:main"
@@ -25,3 +32,7 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
 include = ["agent*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+norecursedirs = ["vendor", ".venv", ".git", ".lfm_agent", "eval_results"]
