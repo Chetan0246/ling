@@ -48,6 +48,7 @@ from rich.table import Table
 from rich.text import Text
 
 from agent.mcp_client import is_mutating_mcp_tool, open_mcp_tools
+from agent.telemetry import LlamaTimingTransport, TimingCollector, aggregate_calls
 from agent.tools import TOOLS
 
 SERVER_URL = os.getenv("LFM_SERVER_URL", "http://127.0.0.1:8080")
@@ -64,6 +65,7 @@ SUMMARY_INPUT_TRIM_TOKENS = int(os.getenv("LFM_SUMMARY_INPUT_TRIM", "10000"))
 SUMMARY_MAX_OUTPUT_TOKENS = int(os.getenv("LFM_SUMMARY_MAX_TOKENS", "2048"))
 SUMMARY_THINKING_BUDGET = int(os.getenv("LFM_SUMMARY_THINKING_BUDGET", "512"))
 MANUAL_COMPACT_KEEP_TOKENS = int(os.getenv("LFM_COMPACT_KEEP_TOKENS", "2000"))
+AGENTS_MD_MAX_CHARS = int(os.getenv("LFM_AGENTS_MD_MAX_CHARS", "2000"))
 
 _UNICODE_HYPHENS = str.maketrans(
     {"\u2010": "-", "\u2011": "-", "\u2012": "-", "\u2013": "-", "\u2212": "-"}
@@ -80,6 +82,11 @@ SYSTEM_PROMPT = (
     "Reserve run_shell strictly for running tests, linters, builds, or read-only diagnostics. "
     "Output tool calls as valid JSON objects. "
     "Keep final responses direct and grounded in tool output."
+)
+
+PLAN_MODE_PROMPT_SUFFIX = (
+    "\n\nREAD-ONLY PLAN MODE: Mutating tools are disabled in this mode. "
+    "Use read-only tools to inspect the codebase, diagnose issues, and propose concrete step-by-step plans or patches without attempting edits."
 )
 
 CODING_SUMMARY_PROMPT = (
@@ -128,6 +135,27 @@ def detect_workspace(start_dir: Path | None = None) -> tuple[Path, bool]:
     if proc.returncode == 0 and proc.stdout.strip():
         return Path(proc.stdout.strip()).resolve(), True
     return base, False
+
+
+def load_repo_instructions(
+    workspace_dir: Path,
+    max_chars: int = AGENTS_MD_MAX_CHARS,
+) -> str | None:
+    """Load AGENTS.md from workspace_dir if present, bounded to max_chars."""
+    agents_file = workspace_dir / "AGENTS.md"
+    if not agents_file.is_file():
+        return None
+    try:
+        text = agents_file.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return None
+    if not text:
+        return None
+    if len(text) > max_chars:
+        note = "\n... (AGENTS.md truncated)"
+        keep = max(0, max_chars - len(note))
+        return text[:keep].rstrip() + note
+    return text
 
 
 def resolve_checkpoint_db(workspace_dir: Path, explicit_db: str | None) -> Path:
@@ -208,18 +236,24 @@ def _make_summary_llm(
     )
 
 
-def build_agent(
+def build_agent_session(
     server_url: str = SERVER_URL,
     model_name: str = MODEL_NAME,
     checkpointer: Any = None,
     mcp_tools: list[BaseTool] | None = None,
     http_async_client: httpx.AsyncClient | None = None,
     stream_usage: bool = False,
-) -> tuple[Any, ChatOpenAI, list[str]]:
-    """Build the LangChain 1.5 agent with built-in + MCP tools, context guards, and HITL."""
+    repo_instructions: str | None = None,
+) -> tuple[Any, Any, ChatOpenAI, list[str]]:
+    """Build (edit_agent, plan_agent, summary_llm, gated_names) sharing checkpointer and middleware."""
     base_url = f"{server_url.rstrip('/')}/v1"
     extra_tools = list(mcp_tools or [])
     all_tools: list[BaseTool] = [*TOOLS, *extra_tools]
+    shared_checkpointer = checkpointer if checkpointer is not None else InMemorySaver()
+
+    system_prompt = SYSTEM_PROMPT
+    if repo_instructions:
+        system_prompt += f"\n\nRepository instructions (AGENTS.md):\n{repo_instructions}"
 
     llm = ChatOpenAI(
         base_url=base_url,
@@ -280,16 +314,48 @@ def build_agent(
                 "description": f"Mutating MCP tool '{tool.name}' requires human approval.",
             }
 
+    gated_set = set(interrupt_on.keys())
     hitl = HumanInTheLoopMiddleware(interrupt_on=interrupt_on)
 
-    agent = create_agent(
+    edit_agent = create_agent(
         model=llm,
         tools=all_tools,
-        system_prompt=SYSTEM_PROMPT,
-        checkpointer=checkpointer if checkpointer is not None else InMemorySaver(),
+        system_prompt=system_prompt,
+        checkpointer=shared_checkpointer,
         middleware=[summarization, context_editing, hitl],
     )
-    return agent, summary_llm, sorted(interrupt_on.keys())
+
+    read_only_tools = [tool for tool in all_tools if tool.name not in gated_set]
+    plan_agent = create_agent(
+        model=llm,
+        tools=read_only_tools,
+        system_prompt=system_prompt + PLAN_MODE_PROMPT_SUFFIX,
+        checkpointer=shared_checkpointer,
+        middleware=[summarization, context_editing],
+    )
+    return edit_agent, plan_agent, summary_llm, sorted(gated_set)
+
+
+def build_agent(
+    server_url: str = SERVER_URL,
+    model_name: str = MODEL_NAME,
+    checkpointer: Any = None,
+    mcp_tools: list[BaseTool] | None = None,
+    http_async_client: httpx.AsyncClient | None = None,
+    stream_usage: bool = False,
+    repo_instructions: str | None = None,
+) -> tuple[Any, ChatOpenAI, list[str]]:
+    """Build the LangChain 1.5 edit agent with built-in + MCP tools, context guards, and HITL."""
+    edit_agent, _plan_agent, summary_llm, gated_names = build_agent_session(
+        server_url=server_url,
+        model_name=model_name,
+        checkpointer=checkpointer,
+        mcp_tools=mcp_tools,
+        http_async_client=http_async_client,
+        stream_usage=stream_usage,
+        repo_instructions=repo_instructions,
+    )
+    return edit_agent, summary_llm, gated_names
 
 
 def _extract_text(content: Any) -> str:
@@ -348,10 +414,45 @@ def _style_unified_diff(diff_lines: list[str]) -> tuple[Text, int, int]:
     return styled, added, removed
 
 
-def _build_file_approval_panel(tool_name: str, args: dict[str, Any]) -> Panel:
+PATH_CHECKED_TOOLS = frozenset(
+    {
+        "write_file",
+        "edit_file",
+        "filesystem_write_file",
+        "filesystem_create_directory",
+        "filesystem_move_file",
+    }
+)
+
+
+def _find_outside_workspace_paths(
+    args: dict[str, Any],
+    workspace_dir: Path | None,
+) -> list[Path]:
+    """Return resolved target paths in args that fall outside workspace_dir."""
+    if workspace_dir is None:
+        return []
+    root = workspace_dir.resolve()
+    outside: list[Path] = []
+    for key in ("path", "source", "destination"):
+        val = args.get(key)
+        if not isinstance(val, str) or not val.strip():
+            continue
+        resolved = Path(val).expanduser().resolve()
+        if not resolved.is_relative_to(root):
+            outside.append(resolved)
+    return outside
+
+
+def _build_file_approval_panel(
+    tool_name: str,
+    args: dict[str, Any],
+    workspace_dir: Path | None = None,
+) -> Panel:
     """Build a Rich Panel with a colored unified diff preview for write/edit file tools."""
     raw_path = str(args.get("path", ""))
     target = Path(raw_path).expanduser().resolve() if raw_path else None
+    outside_paths = _find_outside_workspace_paths(args, workspace_dir)
     warning: str | None = None
     status_label = ""
     diff_lines: list[str] = []
@@ -454,6 +555,15 @@ def _build_file_approval_panel(tool_name: str, args: dict[str, Any]) -> Panel:
         header.append(f"  [{status_label}]", style="dim")
 
     body_parts: list[Any] = [header]
+    if outside_paths and workspace_dir is not None:
+        ws_resolved = workspace_dir.resolve()
+        for out_path in outside_paths:
+            body_parts.append(
+                Text(
+                    f"OUTSIDE WORKSPACE: {out_path} is outside {ws_resolved}",
+                    style="bold red",
+                )
+            )
     if warning:
         body_parts.append(Text(f"Warning: {warning}", style="bold red"))
 
@@ -472,7 +582,7 @@ def _build_file_approval_panel(tool_name: str, args: dict[str, Any]) -> Panel:
     return Panel(
         Group(*body_parts),
         title="Approval Required — File Diff",
-        border_style="yellow",
+        border_style="red" if outside_paths else "yellow",
     )
 
 
@@ -481,7 +591,10 @@ async def _ainput(prompt: str) -> str:
     return await asyncio.to_thread(console.input, prompt)
 
 
-async def _prompt_for_decisions(interrupts: tuple[Any, ...] | list[Any]) -> list[dict[str, Any]]:
+async def _prompt_for_decisions(
+    interrupts: tuple[Any, ...] | list[Any],
+    workspace_dir: Path | None = None,
+) -> list[dict[str, Any]]:
     """Collect approve/edit/reject decisions for every gated built-in or MCP tool call."""
     decisions: list[dict[str, Any]] = []
 
@@ -501,18 +614,31 @@ async def _prompt_for_decisions(interrupts: tuple[Any, ...] | list[Any]) -> list
             )
 
             if tool_name in {"write_file", "filesystem_write_file", "edit_file"}:
-                console.print(_build_file_approval_panel(tool_name, args))
+                console.print(_build_file_approval_panel(tool_name, args, workspace_dir=workspace_dir))
             else:
+                outside_paths = (
+                    _find_outside_workspace_paths(args, workspace_dir)
+                    if tool_name in PATH_CHECKED_TOOLS
+                    else []
+                )
                 preview = str(args.get("command", args))
                 preview_text = Text()
                 preview_text.append(tool_name, style="bold")
+                if outside_paths and workspace_dir is not None:
+                    ws_resolved = workspace_dir.resolve()
+                    for out_path in outside_paths:
+                        preview_text.append("\n")
+                        preview_text.append(
+                            f"OUTSIDE WORKSPACE: {out_path} is outside {ws_resolved}",
+                            style="bold red",
+                        )
                 preview_text.append("\n\n")
                 preview_text.append(preview, style="yellow")
                 console.print(
                     Panel(
                         preview_text,
                         title="Approval Required",
-                        border_style="yellow",
+                        border_style="red" if outside_paths else "yellow",
                     )
                 )
 
@@ -724,9 +850,16 @@ async def compact_thread(
     )
 
 
-async def run_turn(agent: Any, user_input: str, config: dict[str, Any]) -> None:
+async def run_turn(
+    agent: Any,
+    user_input: str,
+    config: dict[str, Any],
+    collector: TimingCollector | None = None,
+    workspace_dir: Path | None = None,
+) -> None:
     """Stream a single user turn asynchronously, pausing cleanly on HITL approvals."""
     stream_input: Any = {"messages": [{"role": "user", "content": user_input}]}
+    call_start = collector.mark() if collector is not None else 0
 
     while True:
         pending_interrupts = None
@@ -798,8 +931,22 @@ async def run_turn(agent: Any, user_input: str, config: dict[str, Any]) -> None:
         if not pending_interrupts:
             break
 
-        decisions = await _prompt_for_decisions(pending_interrupts)
+        decisions = await _prompt_for_decisions(pending_interrupts, workspace_dir=workspace_dir)
         stream_input = Command(resume={"decisions": decisions})
+
+    if collector is not None:
+        turn_calls = collector.since(call_start)
+        if turn_calls:
+            avg_pp, avg_tg, avg_cache, _ = aggregate_calls(turn_calls)
+            thread_id = str(config.get("configurable", {}).get("thread_id", ""))
+            messages = await _get_thread_messages(agent, thread_id) if thread_id else []
+            approx_tokens = count_tokens_approximately(messages) if messages else 0
+            pct = min(100.0, (approx_tokens / max(1, CONTEXT_WINDOW_TOKENS)) * 100.0)
+            console.print(
+                f"[dim]pp: {avg_pp:.1f} t/s | tg: {avg_tg:.1f} t/s | "
+                f"kv reuse: {avg_cache:.0f}% | "
+                f"ctx: {approx_tokens:,} / {CONTEXT_WINDOW_TOKENS:,} ({pct:.1f}%)[/dim]"
+            )
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -840,6 +987,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Expose all filesystem MCP tools alongside built-in tools instead of compact mode.",
     )
+    parser.add_argument(
+        "--plan",
+        action="store_true",
+        help="Start in read-only plan mode (mutating tools excluded).",
+    )
     return parser.parse_args(argv)
 
 
@@ -868,8 +1020,15 @@ async def async_main(argv: list[str] | None = None) -> None:
         else {part.strip().lower() for part in args.mcp.split(",") if part.strip()}
     )
 
+    repo_instructions = load_repo_instructions(workspace_dir)
+    agents_md_label = f"loaded ({len(repo_instructions)} chars)" if repo_instructions else "none"
+    collector = TimingCollector()
+    transport = LlamaTimingTransport(collector)
+    timeout = httpx.Timeout(connect=10.0, read=180.0, write=30.0, pool=10.0)
+
     with contextlib.chdir(workspace_dir):
         async with (
+            httpx.AsyncClient(transport=transport, timeout=timeout) as http_client,
             open_async_sqlite_checkpointer(db_path) as (conn, checkpointer),
             open_mcp_tools(
                 workspace_dir=workspace_dir,
@@ -881,12 +1040,18 @@ async def async_main(argv: list[str] | None = None) -> None:
                 for note in mcp_warnings:
                     console.print(f"[yellow]MCP note:[/yellow] {note}")
 
-                agent, summary_llm, gated_names = build_agent(
+                edit_agent, plan_agent, summary_llm, gated_names = build_agent_session(
                     SERVER_URL,
                     MODEL_NAME,
                     checkpointer=checkpointer,
                     mcp_tools=mcp_tools,
+                    http_async_client=http_client,
+                    stream_usage=True,
+                    repo_instructions=repo_instructions,
                 )
+
+                plan_mode = bool(args.plan)
+                active_agent = plan_agent if plan_mode else edit_agent
 
                 if args.thread:
                     thread_id = args.thread.strip()
@@ -897,20 +1062,23 @@ async def async_main(argv: list[str] | None = None) -> None:
                     thread_id = uuid.uuid4().hex[:8]
 
                 config = {"configurable": {"thread_id": thread_id}}
-                thread_status = await _describe_thread_state(agent, thread_id)
+                thread_status = await _describe_thread_state(active_agent, thread_id)
                 mcp_label = ", ".join(connected_mcp) if connected_mcp else "none"
+                mode_label = "plan (read-only)" if plan_mode else "edit"
 
                 console.print(
                     Panel(
                         f"Model: {MODEL_NAME}\n"
                         f"Server: {SERVER_URL.rstrip('/')}/v1\n"
                         f"Workspace: {workspace_dir} ({'git repo' if is_git_repo else 'directory'})\n"
+                        f"AGENTS.md: {agents_md_label}\n"
+                        f"Mode: {mode_label}\n"
                         f"Checkpoint DB: {db_path}\n"
                         f"Thread: {thread_id} ({thread_status})\n"
                         f"Tools: {len(TOOLS)} built-in + {len(mcp_tools)} MCP ({mcp_label})\n"
                         f"Context Guard: prune @ {TOOL_PRUNE_TRIGGER_TOKENS:,} | auto-summarize @ {SUMMARY_TRIGGER_TOKENS:,}\n"
                         f"HITL Gated: {len(gated_names)} mutating tools (run /tools to inspect)\n"
-                        r"Commands: /compact \[focus], /context, /tools, /threads, /resume ID, /delete ID, /reset, /exit",
+                        r"Commands: /plan, /compact \[focus], /context, /tools, /threads, /resume ID, /delete ID, /reset, /exit",
                         title="LFM2.5 Local Coding Agent",
                         border_style="blue",
                     )
@@ -918,22 +1086,42 @@ async def async_main(argv: list[str] | None = None) -> None:
 
                 try:
                     while True:
-                        user_input = (await _ainput("\n[bold white]You>[/bold white] ")).strip()
+                        prompt_label = (
+                            r"\n[bold magenta]You \[plan]>[/bold magenta] "
+                            if plan_mode
+                            else "\n[bold white]You>[/bold white] "
+                        )
+                        user_input = (await _ainput(prompt_label)).strip()
                         if not user_input:
                             continue
 
                         lower = user_input.lower()
                         if lower in {"/exit", "exit", "quit"}:
                             break
+                        if lower == "/plan":
+                            plan_mode = not plan_mode
+                            active_agent = plan_agent if plan_mode else edit_agent
+                            mode_str = "plan (read-only)" if plan_mode else "edit"
+                            console.print(f"[bold magenta]Switched mode -> {mode_str}[/bold magenta]")
+                            continue
                         if lower == "/context":
-                            await _print_context_usage(agent, thread_id)
+                            await _print_context_usage(active_agent, thread_id)
                             continue
                         if lower == "/tools":
-                            _print_tools_table(TOOLS, mcp_tools, set(gated_names))
+                            gated_set = set(gated_names)
+                            visible_builtins = (
+                                [t for t in TOOLS if t.name not in gated_set] if plan_mode else TOOLS
+                            )
+                            visible_mcp = (
+                                [t for t in mcp_tools if t.name not in gated_set]
+                                if plan_mode
+                                else mcp_tools
+                            )
+                            _print_tools_table(visible_builtins, visible_mcp, gated_set)
                             continue
                         if lower == "/compact" or lower.startswith("/compact "):
                             focus = user_input[len("/compact") :].strip()
-                            await compact_thread(agent, summary_llm, thread_id, focus=focus)
+                            await compact_thread(active_agent, summary_llm, thread_id, focus=focus)
                             continue
                         if lower == "/reset":
                             thread_id = uuid.uuid4().hex[:8]
@@ -948,7 +1136,7 @@ async def async_main(argv: list[str] | None = None) -> None:
                             if target_id:
                                 thread_id = target_id
                                 config = {"configurable": {"thread_id": thread_id}}
-                                status = await _describe_thread_state(agent, thread_id)
+                                status = await _describe_thread_state(active_agent, thread_id)
                                 console.print(
                                     f"[bold cyan]Switched to thread {thread_id}[/bold cyan] ({status})"
                                 )
@@ -964,7 +1152,13 @@ async def async_main(argv: list[str] | None = None) -> None:
                                     console.print(f"[dim]Active thread rotated to: {thread_id}[/dim]")
                             continue
 
-                        await run_turn(agent, user_input, config)
+                        await run_turn(
+                            active_agent,
+                            user_input,
+                            config,
+                            collector=collector,
+                            workspace_dir=workspace_dir,
+                        )
                 except (KeyboardInterrupt, EOFError):
                     console.print("\nExiting.")
 

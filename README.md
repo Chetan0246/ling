@@ -90,8 +90,10 @@ lfm-agent -w /path/to/repo
 - `--mcp SERVERS` — comma-separated MCP servers (`git,filesystem` by default; `none` to disable)
 - `--mcp-config PATH` — path to a custom `mcpServers` JSON file
 - `--mcp-full` — expose all filesystem MCP tools instead of the default compact MCP mode (compact mode omits overlapping filesystem tools to save ~1K prompt tokens and keep routing on built-in `read_file`/`edit_file`/`write_file`)
+- `--plan` — start in read-only plan mode (mutating tools excluded)
 
 ### REPL Commands
+- `/plan` — toggle between `edit` and `plan (read-only)` modes while sharing the same SQLite thread
 - `/compact [focus]` — manually summarize older messages and rewrite the SQLite checkpoint
 - `/context` — inspect approximate token count vs. the `32,768` window and thresholds
 - `/tools` — list active built-in and MCP tools with HITL gate status
@@ -101,9 +103,11 @@ lfm-agent -w /path/to/repo
 - `/reset` — start a fresh thread
 - `/exit` — quit the CLI
 
-## 6. Safety, HITL Approval & 32K Context Guard
+## 6. Safety, HITL Approval, Telemetry & 32K Context Guard
 
-- **HITL Approval (`HumanInTheLoopMiddleware`):** In default compact MCP mode, **11 mutating tools** require interactive approval (`edit_file`, `write_file`, `run_shell`, `filesystem_create_directory`, `filesystem_move_file`, `git_add`, `git_checkout`, `git_commit`, `git_create_branch`, `git_merge`, `git_reset`). `write_file`, `filesystem_write_file`, and `edit_file` render color-coded unified diffs against the file on disk (plus pre-approval warnings for missing files or multi-match edits) before asking to approve or reject; `run_shell` supports approve, edit, or reject.
+- **HITL Approval & Boundary Warnings (`HumanInTheLoopMiddleware`):** In default compact MCP mode, **11 mutating tools** require interactive approval (`edit_file`, `write_file`, `run_shell`, `filesystem_create_directory`, `filesystem_move_file`, `git_add`, `git_checkout`, `git_commit`, `git_create_branch`, `git_merge`, `git_reset`). `write_file`, `filesystem_write_file`, and `edit_file` render color-coded unified diffs against the file on disk (plus pre-approval warnings for missing files or multi-match edits) before asking to approve or reject; `run_shell` supports approve, edit, or reject. File/directory/move targets resolving outside `workspace_dir` trigger a bold red `OUTSIDE WORKSPACE` warning and red panel border.
+- **Repository `AGENTS.md` Auto-Loading:** If `AGENTS.md` exists at the detected workspace root, up to `2,000` characters are automatically appended to the system prompt (shown in the startup banner).
+- **Live Per-Turn Telemetry Footer:** Every assistant turn prints wire-level `llama-server` prefill (`pp`), decode (`tg`), KV prefix reuse (`kv reuse`), and context occupancy (`ctx`) via [agent/telemetry.py](agent/telemetry.py).
 - **Two-Stage 32K Context Protection:**
   1. `ContextEditingMiddleware` (`ClearToolUsesEdit`) prunes older `ToolMessage` payloads at `16,000` tokens (`clear_at_least=4000`, `keep=4`) with zero extra LLM calls.
   2. `SummarizationMiddleware` compacts older turns in SQLite at `22,000` tokens (keeping `6,000` tokens) using a dedicated `summary_llm` capped at `max_tokens=2048` and `512` thinking tokens (`LFM_SUMMARY_THINKING_BUDGET=512`), normalizing Unicode hyphens to ASCII.
