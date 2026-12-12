@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import difflib
 import fnmatch
 import json
 import os
@@ -258,6 +259,29 @@ def _fuzzy_replace(content: str, old_text: str, new_text: str) -> tuple[str, boo
     return content, False, "old_text not found"
 
 
+def _closest_lines_hint(content: str, old_text: str, max_hints: int = 3) -> str:
+    """Return closest matching line numbers/snippets to help local models recover from missed edits."""
+    query_lines = [line.strip() for line in old_text.splitlines() if line.strip()]
+    if not query_lines:
+        return ""
+    anchor = query_lines[0][:120]
+    file_lines = content.splitlines()
+    scored: list[tuple[float, int, str]] = []
+    for idx, line in enumerate(file_lines, start=1):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        ratio = difflib.SequenceMatcher(None, anchor, stripped[:120]).ratio()
+        if ratio >= 0.45:
+            scored.append((ratio, idx, line[:140]))
+    if not scored:
+        return ""
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    top = sorted(scored[:max_hints], key=lambda item: item[1])
+    formatted = "\n".join(f"  {idx}: {snippet}" for _r, idx, snippet in top)
+    return f"\nClosest lines in file:\n{formatted}\nRe-read around these lines before retrying edit_file."
+
+
 def _is_ignored_dir(name: str) -> bool:
     """Return True if a directory name should be excluded from repo scans."""
     return name in IGNORED_DIRS or name.endswith(IGNORED_DIR_SUFFIXES)
@@ -506,7 +530,8 @@ def edit_file(path: str, old_text: str, new_text: str) -> str:
 
     updated, matched, method = _fuzzy_replace(original, old_text, new_text)
     if not matched:
-        return f"Error: {method} in {path}"
+        hint = _closest_lines_hint(original, old_text) if method == "old_text not found" else ""
+        return f"Error: {method} in {path}{hint}"
 
     try:
         _atomic_write_text(target, updated)

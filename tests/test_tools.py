@@ -136,6 +136,24 @@ class TestAgentTools(unittest.TestCase):
             bad = write_file.invoke({"path": str(py_file), "content": "def broken(:\n"})
             self.assertIn("Python syntax error", bad)
 
+            # Missed edit_file returns closest line numbers for self-healing recovery
+            target_js = root / "app.js"
+            write_file.invoke(
+                {
+                    "path": str(target_js),
+                    "content": "function alpha() {\n  return 1;\n}\nfunction beta() {\n  return 2;\n}\n",
+                }
+            )
+            missed = edit_file.invoke(
+                {
+                    "path": str(target_js),
+                    "old_text": "function alpha_typo() {\n  return 1;\n}",
+                    "new_text": "return 99;",
+                }
+            )
+            self.assertIn("Closest lines in file:", missed)
+            self.assertIn("1: function alpha()", missed)
+
             # Binary files are blocked on read_file
             bin_file = root / "bin.dat"
             bin_file.write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00")

@@ -7,12 +7,13 @@ import asyncio
 import contextlib
 import difflib
 import hashlib
+import json
 import os
 import re
 import subprocess
 import sys
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
@@ -20,11 +21,14 @@ import aiosqlite
 import httpx
 from langchain.agents import create_agent
 from langchain.agents.middleware import (
+    AgentMiddleware,
     ClearToolUsesEdit,
     ContextEditingMiddleware,
     HumanInTheLoopMiddleware,
     InterruptOnConfig,
+    ModelCallLimitMiddleware,
     SummarizationMiddleware,
+    ToolCallRequest,
 )
 from langchain_core.messages import (
     AIMessage,
@@ -64,18 +68,21 @@ def _env(primary: str, legacy: str, default: str) -> str:
 SERVER_URL = _env("LING_SERVER_URL", "LFM_SERVER_URL", "http://127.0.0.1:8080")
 MODEL_NAME = _env("LING_MODEL_NAME", "LFM_MODEL_NAME", "Ling-3.0-tiny-Q4_K_M")
 
-# Context budget at llama-server -c 32768 (overridable via env)
-CONTEXT_WINDOW_TOKENS = int(_env("LING_CONTEXT_LIMIT", "LFM_CONTEXT_LIMIT", "32768"))
-TOOL_PRUNE_TRIGGER_TOKENS = int(_env("LING_TOOL_PRUNE_TOKENS", "LFM_TOOL_PRUNE_TOKENS", "16000"))
-TOOL_PRUNE_MIN_RECLAIM = int(_env("LING_TOOL_PRUNE_RECLAIM", "LFM_TOOL_PRUNE_RECLAIM", "4000"))
-TOOL_PRUNE_KEEP_RECENT = int(_env("LING_TOOL_PRUNE_KEEP", "LFM_TOOL_PRUNE_KEEP", "4"))
-SUMMARY_TRIGGER_TOKENS = int(_env("LING_SUMMARY_TRIGGER_TOKENS", "LFM_SUMMARY_TRIGGER_TOKENS", "22000"))
-SUMMARY_KEEP_TOKENS = int(_env("LING_SUMMARY_KEEP_TOKENS", "LFM_SUMMARY_KEEP_TOKENS", "6000"))
-SUMMARY_INPUT_TRIM_TOKENS = int(_env("LING_SUMMARY_INPUT_TRIM", "LFM_SUMMARY_INPUT_TRIM", "10000"))
+# Context budget at llama-server -c 131072 (128K native; prune/compact early to prevent context rot)
+CONTEXT_WINDOW_TOKENS = int(_env("LING_CONTEXT_LIMIT", "LFM_CONTEXT_LIMIT", "131072"))
+TOOL_PRUNE_TRIGGER_TOKENS = int(_env("LING_TOOL_PRUNE_TOKENS", "LFM_TOOL_PRUNE_TOKENS", "36000"))
+TOOL_PRUNE_MIN_RECLAIM = int(_env("LING_TOOL_PRUNE_RECLAIM", "LFM_TOOL_PRUNE_RECLAIM", "8000"))
+TOOL_PRUNE_KEEP_RECENT = int(_env("LING_TOOL_PRUNE_KEEP", "LFM_TOOL_PRUNE_KEEP", "6"))
+SUMMARY_TRIGGER_TOKENS = int(_env("LING_SUMMARY_TRIGGER_TOKENS", "LFM_SUMMARY_TRIGGER_TOKENS", "64000"))
+SUMMARY_KEEP_TOKENS = int(_env("LING_SUMMARY_KEEP_TOKENS", "LFM_SUMMARY_KEEP_TOKENS", "12000"))
+SUMMARY_INPUT_TRIM_TOKENS = int(_env("LING_SUMMARY_INPUT_TRIM", "LFM_SUMMARY_INPUT_TRIM", "20000"))
 SUMMARY_MAX_OUTPUT_TOKENS = int(_env("LING_SUMMARY_MAX_TOKENS", "LFM_SUMMARY_MAX_TOKENS", "2048"))
 SUMMARY_THINKING_BUDGET = int(_env("LING_SUMMARY_THINKING_BUDGET", "LFM_SUMMARY_THINKING_BUDGET", "512"))
-MANUAL_COMPACT_KEEP_TOKENS = int(_env("LING_COMPACT_KEEP_TOKENS", "LFM_COMPACT_KEEP_TOKENS", "2000"))
+MANUAL_COMPACT_KEEP_TOKENS = int(_env("LING_COMPACT_KEEP_TOKENS", "LFM_COMPACT_KEEP_TOKENS", "4000"))
 AGENTS_MD_MAX_CHARS = int(_env("LING_AGENTS_MD_MAX_CHARS", "LFM_AGENTS_MD_MAX_CHARS", "2000"))
+RUN_MODEL_CALL_LIMIT = int(_env("LING_RUN_CALL_LIMIT", "LFM_RUN_CALL_LIMIT", "30"))
+RUN_RECURSION_LIMIT = int(_env("LING_RECURSION_LIMIT", "LFM_RECURSION_LIMIT", "60"))
+LOOP_GUARD_MAX_REPEATS = int(_env("LING_LOOP_MAX_REPEATS", "LFM_LOOP_MAX_REPEATS", "2"))
 
 _UNICODE_HYPHENS = str.maketrans(
     {"\u2010": "-", "\u2011": "-", "\u2012": "-", "\u2013": "-", "\u2212": "-"}
@@ -87,9 +94,9 @@ UI_DIFF_MAX_LINES = 80
 
 SYSTEM_PROMPT = (
     "You are a concise, accurate local coding agent running on Fedora Linux. "
-    "Use search_files, list_files, and git_* MCP tools to inspect the repo before editing. "
+    "Use search_files, list_files, and git_* MCP tools to inspect the repo before editing, and batch independent read-only calls together. "
     "Always use edit_file or write_file to modify or create files — never use run_shell (sed, tee, cat, python -c, etc.) for file edits. "
-    "Reserve run_shell strictly for running tests, linters, builds, or read-only diagnostics. "
+    "Reserve run_shell strictly for running tests, linters, builds, or read-only diagnostics, and verify behavioral edits with checks when available. "
     "Output tool calls as valid JSON objects. "
     "Keep final responses direct and grounded in tool output."
 )
@@ -122,6 +129,103 @@ def check_server_health(server_url: str = SERVER_URL) -> bool:
         return resp.status_code == 200
     except httpx.HTTPError:
         return False
+
+
+def fetch_slot_tokens(server_url: str = SERVER_URL, slot_id: int = 0) -> tuple[int, int] | None:
+    """Return (n_past_or_cached_tokens, n_ctx) for slot_id from llama-server /slots."""
+    slots_url = f"{server_url.rstrip('/')}/slots"
+    try:
+        resp = httpx.get(slots_url, timeout=0.4)
+        if resp.status_code != 200:
+            return None
+        slots = resp.json()
+    except (httpx.HTTPError, ValueError):
+        return None
+    if not isinstance(slots, list):
+        return None
+    for slot in slots:
+        if isinstance(slot, dict) and int(slot.get("id", -1)) == slot_id:
+            n_ctx = int(slot.get("n_ctx", CONTEXT_WINDOW_TOKENS) or CONTEXT_WINDOW_TOKENS)
+            next_tok = slot.get("next_token")
+            if isinstance(next_tok, list) and next_tok and isinstance(next_tok[0], dict):
+                n_past = int(next_tok[0].get("n_past", 0) or 0)
+            else:
+                n_past = int(slot.get("n_past", 0) or 0)
+            return n_past, n_ctx
+    return None
+
+
+def erase_kv_slot(server_url: str = SERVER_URL, slot_id: int = 0) -> bool:
+    """Clear llama-server KV cache for slot_id so fresh/compacted sessions start clean."""
+    erase_url = f"{server_url.rstrip('/')}/slots/{slot_id}?action=erase"
+    try:
+        resp = httpx.post(erase_url, timeout=0.8)
+        return resp.status_code == 200
+    except httpx.HTTPError:
+        return False
+
+
+class LoopGuardMiddleware(AgentMiddleware):
+    """Prevent small local models from repeating identical failing/stalled tool calls."""
+
+    def __init__(self, max_repeats: int = LOOP_GUARD_MAX_REPEATS, window: int = 8) -> None:
+        self.max_repeats = max(1, max_repeats)
+        self.window = max(2, window)
+
+    @staticmethod
+    def _signature(name: str, args: Any) -> tuple[str, str]:
+        try:
+            serialized = json.dumps(args, sort_keys=True, default=str)
+        except TypeError:
+            serialized = str(args)
+        return name, serialized
+
+    def _check_repeat(self, request: ToolCallRequest) -> ToolMessage | None:
+        tool_call = request.tool_call
+        name = str(tool_call.get("name", ""))
+        target_sig = self._signature(name, tool_call.get("args"))
+        messages = (
+            request.state.get("messages", [])
+            if isinstance(request.state, dict)
+            else getattr(request.state, "messages", [])
+        )
+        prior_ai_msgs = [msg for msg in messages[:-1] if isinstance(msg, AIMessage)][-self.window :]
+        prior_repeats = 0
+        for msg in prior_ai_msgs:
+            for tc in getattr(msg, "tool_calls", []) or []:
+                if self._signature(str(tc.get("name", "")), tc.get("args")) == target_sig:
+                    prior_repeats += 1
+        if prior_repeats >= self.max_repeats:
+            return ToolMessage(
+                content=(
+                    f"LoopGuard: Blocked repeated identical call to '{name}' "
+                    f"({prior_repeats} prior identical calls in recent turns). "
+                    "Inspect earlier tool outputs/errors and change arguments or strategy."
+                ),
+                tool_call_id=str(tool_call.get("id", "")),
+                name=name,
+            )
+        return None
+
+    def wrap_tool_call(
+        self,
+        request: ToolCallRequest,
+        handler: Callable[[ToolCallRequest], ToolMessage | Command[Any]],
+    ) -> ToolMessage | Command[Any]:
+        blocked = self._check_repeat(request)
+        if blocked is not None:
+            return blocked
+        return handler(request)
+
+    async def awrap_tool_call(
+        self,
+        request: ToolCallRequest,
+        handler: Callable[[ToolCallRequest], Awaitable[ToolMessage | Command[Any]]],
+    ) -> ToolMessage | Command[Any]:
+        blocked = self._check_repeat(request)
+        if blocked is not None:
+            return blocked
+        return await handler(request)
 
 
 def detect_workspace(start_dir: Path | None = None) -> tuple[Path, bool]:
@@ -285,11 +389,12 @@ def build_agent_session(
     all_tools: list[BaseTool] = [*TOOLS, *extra_tools]
     shared_checkpointer = checkpointer if checkpointer is not None else InMemorySaver()
 
+    # Static blocks first (SYSTEM_PROMPT -> AGENTS.md) so KV prefix caching stays warm across sessions
     system_prompt = SYSTEM_PROMPT
-    if workspace_overview:
-        system_prompt += f"\n\nTop-level workspace files: {workspace_overview}"
     if repo_instructions:
         system_prompt += f"\n\nRepository instructions (AGENTS.md):\n{repo_instructions}"
+    if workspace_overview:
+        system_prompt += f"\n\nTop-level workspace files: {workspace_overview}"
 
     llm = ChatOpenAI(
         base_url=base_url,
@@ -358,14 +463,17 @@ def build_agent_session(
             }
 
     gated_set = set(interrupt_on.keys())
+    loop_guard = LoopGuardMiddleware()
+    call_limit: Any = ModelCallLimitMiddleware(run_limit=RUN_MODEL_CALL_LIMIT, exit_behavior="end")
     hitl = HumanInTheLoopMiddleware(interrupt_on=interrupt_on)
+    base_middleware: list[Any] = [summarization, context_editing, loop_guard, call_limit]
 
     edit_agent = create_agent(
         model=llm,
         tools=all_tools,
         system_prompt=system_prompt,
         checkpointer=shared_checkpointer,
-        middleware=[summarization, context_editing, hitl],
+        middleware=[*base_middleware, hitl],
     )
 
     read_only_tools = [tool for tool in all_tools if tool.name not in gated_set]
@@ -374,7 +482,7 @@ def build_agent_session(
         tools=read_only_tools,
         system_prompt=system_prompt + PLAN_MODE_PROMPT_SUFFIX,
         checkpointer=shared_checkpointer,
-        middleware=[summarization, context_editing],
+        middleware=base_middleware,
     )
     return edit_agent, plan_agent, summary_llm, sorted(gated_set)
 
@@ -764,6 +872,41 @@ def _print_tools_table(builtin_tools: list[BaseTool], mcp_tools: list[BaseTool],
     console.print(table)
 
 
+def _print_git_diff(workspace_dir: Path) -> None:
+    """Display git status and diff stat for the active workspace without spending an LLM turn."""
+    try:
+        status_proc = subprocess.run(
+            ["git", "status", "-s"],
+            cwd=workspace_dir,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+        )
+        if status_proc.returncode != 0:
+            console.print("[dim]Not a git repository (or git unavailable).[/dim]")
+            return
+        diff_proc = subprocess.run(
+            ["git", "diff", "--stat"],
+            cwd=workspace_dir,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        console.print(f"[red]git diff failed:[/red] {exc}")
+        return
+
+    status_out = status_proc.stdout.strip()
+    diff_out = diff_proc.stdout.strip()
+    if not status_out and not diff_out:
+        console.print("[dim]Working tree clean.[/dim]")
+        return
+    body = "\n\n".join(part for part in (status_out, diff_out) if part)
+    console.print(Panel(Text(body), title="Workspace Git Status & Diff", border_style="cyan"))
+
+
 async def _get_thread_messages(agent: Any, thread_id: str) -> list[Any]:
     """Read saved messages for a thread from the async checkpointer."""
     try:
@@ -788,21 +931,30 @@ async def _describe_thread_state(agent: Any, thread_id: str) -> str:
         if len(last_text) > 50
         else (f' — last: "{last_text}"' if last_text else "")
     )
-    return f"{len(messages)} msgs, ~{approx_tokens:,} tok ({pct:.0f}% of 32K){preview}"
+    ctx_label = f"{CONTEXT_WINDOW_TOKENS // 1024}K" if CONTEXT_WINDOW_TOKENS % 1024 == 0 else str(CONTEXT_WINDOW_TOKENS)
+    return f"{len(messages)} msgs, ~{approx_tokens:,} tok ({pct:.0f}% of {ctx_label}){preview}"
 
 
 async def _print_context_usage(agent: Any, thread_id: str) -> None:
-    """Print detailed approximate token usage for the active thread."""
+    """Print detailed approximate token usage and live llama-server KV slot occupancy."""
     messages = await _get_thread_messages(agent, thread_id)
     approx_tokens = count_tokens_approximately(messages) if messages else 0
     tool_msgs = sum(1 for msg in messages if isinstance(msg, ToolMessage))
     pct = min(100.0, (approx_tokens / max(1, CONTEXT_WINDOW_TOKENS)) * 100.0)
+    slot_info = fetch_slot_tokens(SERVER_URL)
+    slot_line = (
+        f"Server KV slot 0: {slot_info[0]:,} / {slot_info[1]:,} tokens\n"
+        if slot_info is not None
+        else "Server KV slot 0: unavailable\n"
+    )
     console.print(
         Panel(
             f"Messages: {len(messages)} ({tool_msgs} tool outputs)\n"
             f"Approx history tokens: ~{approx_tokens:,} / {CONTEXT_WINDOW_TOKENS:,} ({pct:.1f}%)\n"
+            f"{slot_line}"
             f"Auto tool pruning: {TOOL_PRUNE_TRIGGER_TOKENS:,} tok (keep last {TOOL_PRUNE_KEEP_RECENT} outputs)\n"
             f"Auto summarization: {SUMMARY_TRIGGER_TOKENS:,} tok (keep last {SUMMARY_KEEP_TOKENS:,} tok)\n"
+            f"Run safety caps: {RUN_MODEL_CALL_LIMIT} model calls / turn, loop repeat cap {LOOP_GUARD_MAX_REPEATS}\n"
             f"Manual compaction: /compact [optional focus] (keeps last ~{MANUAL_COMPACT_KEEP_TOKENS:,} tok)",
             title=f"Context Budget — Thread {thread_id}",
             border_style="cyan",
@@ -882,6 +1034,7 @@ async def compact_thread(
     )
 
     after_tokens = count_tokens_approximately(new_messages)
+    erase_kv_slot(SERVER_URL)
     console.print(
         Panel(
             f"{summary_text}\n\n"
@@ -904,6 +1057,7 @@ async def run_turn(
     stream_input: Any = {"messages": [{"role": "user", "content": user_input}]}
     call_start = collector.mark() if collector is not None else 0
 
+    stream_config = {**config, "recursion_limit": max(10, RUN_RECURSION_LIMIT)}
     while True:
         pending_interrupts = None
         streaming_assistant = False
@@ -911,7 +1065,7 @@ async def run_turn(
 
         async for mode, data in agent.astream(
             stream_input,
-            config=config,
+            config=stream_config,
             stream_mode=["messages", "updates"],
         ):
             if mode == "messages":
@@ -1159,9 +1313,9 @@ async def async_main(argv: list[str] | None = None) -> None:
                         f"Checkpoint DB: {db_path}\n"
                         f"Thread: {thread_id} ({thread_status})\n"
                         f"Tools: {len(TOOLS)} built-in + {len(mcp_tools)} MCP ({mcp_label})\n"
-                        f"Context Guard: prune @ {TOOL_PRUNE_TRIGGER_TOKENS:,} | auto-summarize @ {SUMMARY_TRIGGER_TOKENS:,}\n"
+                        f"Context Guard: {CONTEXT_WINDOW_TOKENS:,} max | prune @ {TOOL_PRUNE_TRIGGER_TOKENS:,} | auto-summarize @ {SUMMARY_TRIGGER_TOKENS:,}\n"
                         f"HITL Gated: {len(gated_names)} mutating tools (run /tools to inspect)\n"
-                        r"Commands: /plan, /think, /compact \[focus], /context, /tools, /threads, /resume ID, /delete ID, /reset, /exit",
+                        r"Commands: /plan, /think, /diff, /compact \[focus], /context, /tools, /threads, /resume ID, /delete ID, /reset, /exit",
                         title="Ling Local Coding Agent",
                         border_style="blue",
                     )
@@ -1219,6 +1373,9 @@ async def async_main(argv: list[str] | None = None) -> None:
                             )
                             _print_tools_table(visible_builtins, visible_mcp, gated_set)
                             continue
+                        if lower == "/diff":
+                            _print_git_diff(workspace_dir)
+                            continue
                         if lower == "/compact" or lower.startswith("/compact "):
                             focus = user_input[len("/compact") :].strip()
                             await compact_thread(active_agent, summary_llm, thread_id, focus=focus)
@@ -1226,6 +1383,7 @@ async def async_main(argv: list[str] | None = None) -> None:
                         if lower == "/reset":
                             thread_id = uuid.uuid4().hex[:8]
                             config = {"configurable": {"thread_id": thread_id}}
+                            erase_kv_slot(SERVER_URL)
                             console.print(f"[dim]Started new thread: {thread_id}[/dim]")
                             continue
                         if lower == "/threads":

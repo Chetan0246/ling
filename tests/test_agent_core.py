@@ -9,12 +9,15 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from langchain_core.messages import HumanMessage
+from langchain.agents.middleware import ToolCallRequest
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.tools import BaseTool, StructuredTool
 from langgraph.checkpoint.memory import InMemorySaver
 from rich.console import Console
 
 from agent.main import (
+    CONTEXT_WINDOW_TOKENS,
+    LoopGuardMiddleware,
     _build_file_approval_panel,
     _find_outside_workspace_paths,
     build_agent_session,
@@ -174,6 +177,36 @@ class TestAgentCore(unittest.TestCase):
             self.assertIn("README.md", overview)
             self.assertIn("src/", overview)
             self.assertNotIn(".git", overview)
+
+    def test_128k_default_and_loop_guard_blocks_identical_repeats(self) -> None:
+        self.assertGreaterEqual(CONTEXT_WINDOW_TOKENS, 131072)
+
+        guard = LoopGuardMiddleware(max_repeats=2, window=6)
+        tc1 = {"name": "read_file", "args": {"path": "a.py"}, "id": "c1"}
+        tc2 = {"name": "read_file", "args": {"path": "a.py"}, "id": "c2"}
+        tc3 = {"name": "read_file", "args": {"path": "a.py"}, "id": "c3"}
+        state = {
+            "messages": [
+                HumanMessage(content="inspect"),
+                AIMessage(content="", tool_calls=[tc1]),
+                AIMessage(content="", tool_calls=[tc2]),
+                AIMessage(content="", tool_calls=[tc3]),
+            ]
+        }
+        req = ToolCallRequest(tool_call=tc3, tool=None, state=state, runtime=None)  # type: ignore[arg-type]
+
+        called = False
+
+        def handler(_r: ToolCallRequest) -> ToolMessage:
+            nonlocal called
+            called = True
+            return ToolMessage(content="ok", tool_call_id="c3", name="read_file")
+
+        result = guard.wrap_tool_call(req, handler)
+        self.assertFalse(called)
+        self.assertIsInstance(result, ToolMessage)
+        assert isinstance(result, ToolMessage)
+        self.assertIn("LoopGuard: Blocked repeated identical call", str(result.content))
 
 
 if __name__ == "__main__":

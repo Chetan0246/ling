@@ -6,7 +6,7 @@ Local AI coding agent workspace tuned for an **AMD Ryzen 7 250 + Radeon 780M (`g
 
 - **Default Model:** `Ling-3.0-tiny-Q4_K_M.gguf` (~4.49 GiB; `7.9B` total / `1.3B` active MLA + MoE; override via `LING_GGUF_PATH` / `LING_MODEL_NAME`)
 - **Inference Engine:** Upstream `llama.cpp` (`llama-server`) built with `-DGGML_VULKAN=ON -DGGML_NATIVE=ON -DLLAMA_OPENSSL=ON` (`99` layers offloaded to `Vulkan0`)
-- **Context & KV Cache:** `-c 32768 -ctk f16 -ctv f16 -kvu -b 2048 -ub 512 --cache-prompt --cache-reuse 64 --no-reasoning-preserve --no-webui` (~5.7 GB VRAM @ 16k; lossless `f16` KV avoids ~40% RADV `q8_0` dequantization prefill penalty)
+- **Context & KV Cache:** `-c 131072 -ctk f16 -ctv f16 -kvu -b 2048 -ub 512 --cache-prompt --cache-reuse 64 --no-reasoning-preserve --no-webui` (~5.67 GiB GTT delta @ 128K native context; lossless `f16` KV avoids ~40% RADV `q8_0` dequantization prefill penalty)
 - **Kernel & Power Tuning:** `ttm.pages_limit=2883584` (11 GiB GTT cap), Fedora `tuned-adm` `throughput-performance` profile
 - **Sampling & Tool Calling:** `temperature=0.1/0.2`, `top_k=50`, `repeat_penalty=1.05`, `--jinja`, toggleable thinking (`--instant` / `/think`)
 
@@ -96,8 +96,9 @@ ling -w /path/to/repo
 ### REPL Commands
 - `/plan` — toggle between `edit` and `plan (read-only)` modes while sharing the same SQLite thread
 - `/think` — toggle between `thinking` and `instant` reasoning modes mid-session
-- `/compact [focus]` — manually summarize older messages and rewrite the SQLite checkpoint
-- `/context` — inspect approximate token count vs. the `32,768` window and thresholds
+- `/diff` — inspect `git status -s` and `git diff --stat` without spending an LLM turn
+- `/compact [focus]` — manually summarize older messages, rewrite SQLite checkpoint, and clear slot `0` KV state
+- `/context` — inspect approximate token count, live `llama-server` `/slots` KV usage, and safety thresholds
 - `/tools` — list active built-in and MCP tools with HITL gate status
 - `/threads` — list saved SQLite threads
 - `/resume ID` — switch active SQLite thread mid-session
@@ -105,15 +106,16 @@ ling -w /path/to/repo
 - `/reset` — start a fresh thread
 - `/exit` — quit the CLI
 
-## 6. Safety, HITL Approval, Telemetry & 32K Context Guard
+## 6. Safety, HITL Approval, Telemetry & 128K Context Engineering
 
-- **Poka-Yoke Tool Hardening ([agent/tools.py](agent/tools.py)):** Path cleaning (`clean_path`), outer markdown code-fence stripping, 4-tier fuzzy `edit_file` (exact -> LF normalization -> indentation-tolerant -> smart quotes), atomic temp-file writes preserving permissions, binary read/edit guards, lightweight syntax validation for `.py`/`.json`/`.sh`/`.js`, and a destructive shell command guard.
+- **Poka-Yoke Tool Hardening ([agent/tools.py](agent/tools.py)):** Path cleaning (`clean_path`), outer markdown code-fence stripping, 4-tier fuzzy `edit_file` with closest-line recovery hints on misses, atomic temp-file writes preserving permissions, binary read/edit guards, lightweight syntax validation for `.py`/`.json`/`.sh`/`.js`, and a destructive shell command guard.
+- **Loop & Runaway Protection ([agent/main.py](agent/main.py)):** `LoopGuardMiddleware` blocks consecutive identical repeated tool calls (`LING_LOOP_MAX_REPEATS=2`), `ModelCallLimitMiddleware` caps per-turn model calls (`LING_RUN_CALL_LIMIT=30`), and `recursion_limit` (`LING_RECURSION_LIMIT=60`) prevents infinite loops.
 - **HITL Approval & Boundary Warnings (`HumanInTheLoopMiddleware`):** In default compact MCP mode, **11 mutating tools** require interactive approval (`edit_file`, `write_file`, `run_shell`, `filesystem_create_directory`, `filesystem_move_file`, `git_add`, `git_checkout`, `git_commit`, `git_create_branch`, `git_merge`, `git_reset`). `write_file`, `filesystem_write_file`, and `edit_file` render color-coded unified diffs against the file on disk (plus pre-approval warnings for missing files or multi-match edits) before asking to approve or reject; `run_shell` supports approve, edit, or reject. File/directory/move targets resolving outside `workspace_dir` trigger a bold red `OUTSIDE WORKSPACE` warning and red panel border.
-- **Repository `AGENTS.md` Auto-Loading:** If `AGENTS.md` exists at the detected workspace root, up to `2,000` characters are automatically appended to the system prompt (shown in the startup banner).
+- **Prefix-Stable Prompt & `AGENTS.md` Auto-Loading:** Static `SYSTEM_PROMPT` and `AGENTS.md` (up to `2,000` chars) sit at the top of the prompt before top-level workspace file overview so `--cache-reuse` keeps KV prefixes hot across turns.
 - **Live Per-Turn Telemetry Footer:** Every assistant turn prints wire-level `llama-server` prefill (`pp`), decode (`tg`), KV prefix reuse (`kv reuse`), and context occupancy (`ctx`) via [agent/telemetry.py](agent/telemetry.py).
-- **Two-Stage 32K Context Protection:**
-  1. `ContextEditingMiddleware` (`ClearToolUsesEdit`) prunes older `ToolMessage` payloads at `16,000` tokens (`clear_at_least=4000`, `keep=4`) with zero extra LLM calls.
-  2. `SummarizationMiddleware` compacts older turns in SQLite at `22,000` tokens (keeping `6,000` tokens) using a dedicated `summary_llm` capped at `max_tokens=2048` and `512` thinking tokens (`LING_SUMMARY_THINKING_BUDGET=512`), normalizing Unicode hyphens to ASCII.
+- **Anti-Context-Rot 128K Protection:** Even with `131,072` native server context, long unpruned sessions degrade attention, so protection triggers early:
+  1. `ContextEditingMiddleware` (`ClearToolUsesEdit`) prunes older `ToolMessage` payloads at `36,000` tokens (`clear_at_least=8000`, `keep=6`) with zero extra LLM calls.
+  2. `SummarizationMiddleware` compacts older turns in SQLite at `64,000` tokens (keeping `12,000` tokens) using a dedicated `summary_llm` capped at `max_tokens=2048` and `512` thinking tokens (`LING_SUMMARY_THINKING_BUDGET=512`), normalizing Unicode hyphens to ASCII. `/reset` and `/compact` also clear slot `0` via `/slots/0?action=erase`.
 
 ## 7. Benchmark Suite (`agent.benchmark`)
 
