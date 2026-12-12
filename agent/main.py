@@ -6,14 +6,17 @@ import argparse
 import asyncio
 import contextlib
 import difflib
+import functools
 import hashlib
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import sys
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -44,7 +47,6 @@ from langchain_core.tools import BaseTool
 from langchain_openai import ChatOpenAI
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
-from langgraph.errors import GraphRecursionError
 from langgraph.graph.message import REMOVE_ALL_MESSAGES
 from langgraph.types import Command
 from pydantic import SecretStr
@@ -58,10 +60,13 @@ from agent.local_tools import binary, browser_shell
 from agent.mcp_client import is_mutating_mcp_tool, open_mcp_tools
 from agent.project import Project
 from agent.project import allowed as path_allowed
+from agent.runner import RunController
+from agent.task import BLOCKED, DONE, UNVERIFIED, Evidence, LingState, TaskState
 from agent.telemetry import LlamaTimingTransport, TimingCollector, aggregate_calls
 from agent.tools import (
     _CODE_FENCE_EXTENSIONS,
     TOOLS,
+    _atomic_write_text,
     _fuzzy_replace,
     _resolve_path,
     _strip_code_fences,
@@ -94,6 +99,9 @@ SUMMARY_INPUT_TRIM_TOKENS = int(_env("LING_SUMMARY_INPUT_TRIM", "LFM_SUMMARY_INP
 SUMMARY_MAX_OUTPUT_TOKENS = int(_env("LING_SUMMARY_MAX_TOKENS", "LFM_SUMMARY_MAX_TOKENS", "2048"))
 SUMMARY_THINKING_BUDGET = int(_env("LING_SUMMARY_THINKING_BUDGET", "LFM_SUMMARY_THINKING_BUDGET", "512"))
 MANUAL_COMPACT_KEEP_TOKENS = int(_env("LING_COMPACT_KEEP_TOKENS", "LFM_COMPACT_KEEP_TOKENS", "4000"))
+MAX_OUTPUT_TOKENS = int(_env("LING_MAX_OUTPUT_TOKENS", "LFM_MAX_OUTPUT_TOKENS", "8192"))
+# One capped completion on this APU can take ~5 minutes, so the read timeout must cover it.
+READ_TIMEOUT_SECONDS = float(_env("LING_READ_TIMEOUT", "LFM_READ_TIMEOUT", "600"))
 AGENTS_MD_MAX_CHARS = int(_env("LING_AGENTS_MD_MAX_CHARS", "LFM_AGENTS_MD_MAX_CHARS", "2000"))
 RUN_MODEL_CALL_LIMIT = int(_env("LING_RUN_CALL_LIMIT", "LFM_RUN_CALL_LIMIT", "30"))
 RUN_RECURSION_LIMIT = int(_env("LING_RECURSION_LIMIT", "LFM_RECURSION_LIMIT", "60"))
@@ -414,6 +422,38 @@ def context_guards(summary_llm):
     return summarization, context_editing
 
 
+def make_agent_llm(
+    server_url: str = SERVER_URL,
+    model_name: str = MODEL_NAME,
+    *,
+    profile: str = "current",
+    enable_thinking: bool = True,
+    http_async_client: httpx.AsyncClient | None = None,
+    stream_usage: bool = False,
+) -> ChatOpenAI:
+    """Build the main agent model, with a hard output cap per call."""
+    temp, k, top_p = PROFILES[profile]
+    return ChatOpenAI(
+        base_url=f"{server_url.rstrip('/')}/v1",
+        api_key=SecretStr("local-no-key-needed"),
+        model=model_name,
+        temperature=0.1 if not enable_thinking else temp,
+        top_p=top_p,
+        # Without a cap one rambling turn can decode past 28k tokens (~15 min on this APU).
+        max_completion_tokens=MAX_OUTPUT_TOKENS,
+        stream_usage=stream_usage,
+        http_async_client=http_async_client,
+        extra_body={
+            "top_k": k,
+            "repeat_penalty": 1.05,
+            "cache_prompt": True,
+            "id_slot": 0,
+            "n_keep": 32,
+            "chat_template_kwargs": {"enable_thinking": enable_thinking},
+        },
+    )
+
+
 def build_agent_session(
     server_url: str = SERVER_URL,
     model_name: str = MODEL_NAME,
@@ -430,13 +470,11 @@ def build_agent_session(
     shell_tool: BaseTool | None = None,
 ) -> tuple[Any, Any, ChatOpenAI, list[str]]:
     """Build (edit_agent, plan_agent, summary_llm, gated_names) sharing checkpointer and middleware."""
-    base_url = f"{server_url.rstrip('/')}/v1"
     extra_tools = list(mcp_tools or [])
     builtins = TOOLS + (project_tools(project) if project else [])
     if shell_tool is not None:
         builtins = [shell_tool if t.name == "run_shell" else t for t in builtins]
     all_tools: list[BaseTool] = [*builtins, *extra_tools]
-    temp, k, top_p = PROFILES[profile]
     shared_checkpointer = checkpointer if checkpointer is not None else InMemorySaver()
 
     # Static blocks first (SYSTEM_PROMPT -> AGENTS.md) so KV prefix caching stays warm across sessions
@@ -446,22 +484,13 @@ def build_agent_session(
     if workspace_overview:
         system_prompt += f"\n\nTop-level workspace files: {workspace_overview}"
 
-    llm = ChatOpenAI(
-        base_url=base_url,
-        api_key=SecretStr("local-no-key-needed"),
-        model=model_name,
-        temperature=0.1 if not enable_thinking else temp,
-        top_p=top_p,
-        stream_usage=stream_usage,
+    llm = make_agent_llm(
+        server_url,
+        model_name,
+        profile=profile,
+        enable_thinking=enable_thinking,
         http_async_client=http_async_client,
-        extra_body={
-            "top_k": k,
-            "repeat_penalty": 1.05,
-            "cache_prompt": True,
-            "id_slot": 0,
-            "n_keep": 32,
-            "chat_template_kwargs": {"enable_thinking": enable_thinking},
-        },
+        stream_usage=stream_usage,
     )
     summary_llm = _make_summary_llm(
         server_url,
@@ -514,6 +543,7 @@ def build_agent_session(
         system_prompt=system_prompt,
         checkpointer=shared_checkpointer,
         middleware=[*base_middleware, hitl],
+        state_schema=LingState,
     )
 
     read_only_tools = [tool for tool in all_tools if tool.name not in gated_set]
@@ -523,6 +553,7 @@ def build_agent_session(
         system_prompt=system_prompt + PLAN_MODE_PROMPT_SUFFIX,
         checkpointer=shared_checkpointer,
         middleware=base_middleware,
+        state_schema=LingState,
     )
     return edit_agent, plan_agent, summary_llm, sorted(gated_set)
 
@@ -920,7 +951,31 @@ async def _prompt_for_decisions(
                     }
                 )
 
+    rejected = sum(1 for decision in decisions if decision.get("type") == "reject")
+    active = journal.get()
+    if active is not None and rejected:
+        active["rejected"] = int(active.get("rejected", 0)) + rejected
     return decisions
+
+
+def undo_persisted(project: Project, thread_id: str, workspace_dir: Path) -> str:
+    """Restore the most recent journaled built-in edit after a restart."""
+    row = project.recent_edit(thread_id)
+    if row is None:
+        return "No edits to undo"
+    ident, rel, before, after_hash = row
+    target = (workspace_dir / rel).resolve()
+    if not path_allowed(target, workspace_dir):
+        return "Refused undo: path outside workspace"
+    current = snapshot(target)
+    if (hashlib.sha256(current).hexdigest() if current is not None else "") != after_hash:
+        return "Refused undo because the file changed"
+    if before is None:
+        target.unlink(missing_ok=True)
+    else:
+        _atomic_write_text(target, before.decode("utf8"))
+    project.drop_edit(ident)
+    return f"Restored {rel}"
 
 
 async def _print_threads_table(conn: aiosqlite.Connection, active_thread: str) -> None:
@@ -1335,6 +1390,187 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+@dataclass
+class Session:
+    """Everything a REPL command may read or change."""
+
+    args: argparse.Namespace
+    project: Project
+    conn: Any
+    checkpointer: Any
+    collector: TimingCollector
+    http_client: Any
+    mcp_tools: list[BaseTool]
+    state: dict[str, Any]
+    workspace_dir: Path
+    repo_instructions: str | None
+    workspace_overview: str | None
+    summary_llm: Any
+    edit_agent: Any
+    plan_agent: Any
+    gated_names: list[str]
+    active_agent: Any
+    thread_id: str
+    config: dict[str, Any]
+    plan_mode: bool
+    instant_mode: bool
+
+    def use_plan_agent(self) -> None:
+        self.active_agent = self.plan_agent if self.plan_mode else self.edit_agent
+
+    def rebuild(self) -> None:
+        """Rebuild both agents after a reasoning-mode change."""
+        self.edit_agent, self.plan_agent, self.summary_llm, self.gated_names = build_agent_session(
+            SERVER_URL,
+            MODEL_NAME,
+            checkpointer=self.checkpointer,
+            mcp_tools=self.mcp_tools,
+            http_async_client=self.http_client,
+            stream_usage=True,
+            repo_instructions=self.repo_instructions,
+            enable_thinking=not self.instant_mode,
+            workspace_overview=self.workspace_overview,
+            project=self.project,
+            profile=self.args.profile,
+            adaptive=self.args.adaptive and not self.instant_mode,
+        )
+        self.use_plan_agent()
+
+    def new_thread(self, thread_id: str) -> None:
+        self.thread_id = thread_id
+        self.config = {"configurable": {"thread_id": thread_id}}
+
+    def sync(
+        self,
+    ) -> tuple[bool, Any, Any, Any, Any, list[str], bool, str, dict[str, Any]]:
+        """Return the fields the turn loop keeps in local variables."""
+        return (
+            self.plan_mode,
+            self.active_agent,
+            self.edit_agent,
+            self.plan_agent,
+            self.summary_llm,
+            self.gated_names,
+            self.instant_mode,
+            self.thread_id,
+            self.config,
+        )
+
+
+COMMANDS = ("exit", "handled", "turn")
+PROJECT_COMMANDS = ("/project", "/memory", "/remember", "/forget", "/history")
+
+
+async def handle_command(session: Session, text: str) -> str:
+    """Handle one REPL command. Returns 'exit', 'handled', or 'turn'."""
+    lower = text.lower()
+    if lower in {"/exit", "exit", "quit"}:
+        return "exit"
+    if lower.split()[0] in PROJECT_COMMANDS:
+        try:
+            console.print(session.project.command(text), markup=False)
+        except (ValueError, OSError) as exc:
+            console.print(str(exc), markup=False)
+        return "handled"
+    if lower == "/undo":
+        if session.plan_mode:
+            console.print("Leave plan mode to undo", markup=False)
+        else:
+            result = undo_last(session.state)
+            if result == "No edits to undo":
+                result = await asyncio.to_thread(
+                    undo_persisted, session.project, session.thread_id, session.workspace_dir
+                )
+            console.print(result, markup=False)
+        return "handled"
+    if lower == "/task":
+        try:
+            state = await session.active_agent.aget_state(session.config)
+        except sqlite3.Error as exc:
+            console.print(f"[yellow]Cannot read task state: {exc}[/yellow]")
+            return "handled"
+        current = (getattr(state, "values", None) or {}).get("task")
+        console.print(TaskState.from_dict(current).summary(), markup=False)
+        return "handled"
+    if lower == "/checks":
+        console.print(checks(session.workspace_dir))
+        return "handled"
+    if lower == "/plan":
+        session.plan_mode = not session.plan_mode
+        session.use_plan_agent()
+        mode_str = "plan (read-only)" if session.plan_mode else "edit"
+        console.print(f"[bold magenta]Switched mode -> {mode_str}[/bold magenta]")
+        return "handled"
+    if lower in {"/think", "/instant"}:
+        session.instant_mode = not session.instant_mode if lower == "/think" else True
+        session.rebuild()
+        reason_str = (
+            "instant (no thinking)"
+            if session.instant_mode
+            else "adaptive"
+            if session.args.adaptive
+            else "thinking"
+        )
+        console.print(f"[bold cyan]Switched reasoning -> {reason_str}[/bold cyan]")
+        return "handled"
+    if lower == "/context":
+        await _print_context_usage(session.active_agent, session.thread_id)
+        return "handled"
+    if lower == "/tools":
+        gated = set(session.gated_names)
+        available = TOOLS + project_tools(session.project)
+        visible_builtins = (
+            [t for t in available if t.name not in gated] if session.plan_mode else available
+        )
+        visible_mcp = (
+            [t for t in session.mcp_tools if t.name not in gated]
+            if session.plan_mode
+            else session.mcp_tools
+        )
+        _print_tools_table(visible_builtins, visible_mcp, gated)
+        return "handled"
+    if lower == "/diff":
+        _print_git_diff(session.workspace_dir)
+        return "handled"
+    if lower == "/compact" or lower.startswith("/compact "):
+        focus = text[len("/compact") :].strip()
+        try:
+            await compact_thread(
+                session.active_agent, session.summary_llm, session.thread_id, focus=focus
+            )
+        except (ModelError, httpx.TransportError) as exc:
+            console.print(
+                f"Compaction interrupted ({type(exc).__name__}). Check llama-server and retry.",
+                style="red",
+                markup=False,
+            )
+        return "handled"
+    if lower == "/reset":
+        session.new_thread(uuid.uuid4().hex[:8])
+        console.print(f"[dim]Started new thread: {session.thread_id}[/dim]")
+        return "handled"
+    if lower == "/threads":
+        await _print_threads_table(session.conn, session.thread_id)
+        return "handled"
+    if lower.startswith("/resume "):
+        target = text.split(maxsplit=1)[1].strip()
+        if target:
+            session.new_thread(target)
+            status = await _describe_thread_state(session.active_agent, session.thread_id)
+            console.print(f"[bold cyan]Switched to thread {session.thread_id}[/bold cyan] ({status})")
+        return "handled"
+    if lower.startswith("/delete "):
+        target = text.split(maxsplit=1)[1].strip()
+        if target:
+            await session.checkpointer.adelete_thread(target)
+            console.print(f"[yellow]Deleted thread:[/yellow] {target}")
+            if target == session.thread_id:
+                session.new_thread(uuid.uuid4().hex[:8])
+                console.print(f"[dim]Active thread rotated to: {session.thread_id}[/dim]")
+        return "handled"
+    return "turn"
+
+
 async def async_main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
 
@@ -1383,7 +1619,7 @@ async def async_main(argv: list[str] | None = None) -> None:
     agents_md_label = f"loaded ({len(repo_instructions)} chars)" if repo_instructions else "none"
     collector = TimingCollector()
     transport = LlamaTimingTransport(collector)
-    timeout = httpx.Timeout(connect=10.0, read=180.0, write=30.0, pool=10.0)
+    timeout = httpx.Timeout(connect=10.0, read=READ_TIMEOUT_SECONDS, write=30.0, pool=10.0)
 
     with contextlib.chdir(workspace_dir):
         async with (
@@ -1435,6 +1671,29 @@ async def async_main(argv: list[str] | None = None) -> None:
             mode_label = "plan (read-only)" if plan_mode else "edit"
             reason_label = "instant" if instant_mode else "adaptive" if args.adaptive else "thinking"
 
+            session = Session(
+                args=args,
+                project=project,
+                conn=conn,
+                checkpointer=checkpointer,
+                collector=collector,
+                http_client=http_client,
+                mcp_tools=mcp_tools,
+                state=state,
+                workspace_dir=workspace_dir,
+                repo_instructions=repo_instructions,
+                workspace_overview=workspace_overview,
+                summary_llm=summary_llm,
+                edit_agent=edit_agent,
+                plan_agent=plan_agent,
+                gated_names=gated_names,
+                active_agent=active_agent,
+                thread_id=thread_id,
+                config=config,
+                plan_mode=plan_mode,
+                instant_mode=instant_mode,
+            )
+
             console.print(
                 Panel(
                     f"Model: {MODEL_NAME}\n"
@@ -1464,176 +1723,115 @@ async def async_main(argv: list[str] | None = None) -> None:
                     if not user_input:
                         continue
 
-                    lower = user_input.lower()
-                    if lower in {"/exit", "exit", "quit"}:
+                    action = await handle_command(session, user_input)
+                    if action == "exit":
                         break
-                    if lower.split()[0] in {"/project", "/memory", "/remember", "/forget", "/history"}:
-                        try:
-                            console.print(project.command(user_input), markup=False)
-                        except (ValueError, OSError) as exc:
-                            console.print(str(exc), markup=False)
-                        continue
-                    if lower == "/undo":
-                        console.print(
-                            "Leave plan mode to undo" if plan_mode else undo_last(state), markup=False
-                        )
-                        continue
-                    if lower == "/checks":
-                        console.print(checks(workspace_dir))
-                        continue
-                    if lower == "/plan":
-                        plan_mode = not plan_mode
-                        active_agent = plan_agent if plan_mode else edit_agent
-                        mode_str = "plan (read-only)" if plan_mode else "edit"
-                        console.print(f"[bold magenta]Switched mode -> {mode_str}[/bold magenta]")
-                        continue
-                    if lower in {"/think", "/instant"}:
-                        instant_mode = not instant_mode if lower == "/think" else True
-                        edit_agent, plan_agent, summary_llm, gated_names = build_agent_session(
-                            SERVER_URL,
-                            MODEL_NAME,
-                            checkpointer=checkpointer,
-                            mcp_tools=mcp_tools,
-                            http_async_client=http_client,
-                            stream_usage=True,
-                            repo_instructions=repo_instructions,
-                            enable_thinking=not instant_mode,
-                            workspace_overview=workspace_overview,
-                            project=project,
-                            profile=args.profile,
-                            adaptive=args.adaptive and not instant_mode,
-                        )
-                        active_agent = plan_agent if plan_mode else edit_agent
-                        reason_str = (
-                            "instant (no thinking)"
-                            if instant_mode
-                            else "adaptive"
-                            if args.adaptive
-                            else "thinking"
-                        )
-                        console.print(f"[bold cyan]Switched reasoning -> {reason_str}[/bold cyan]")
-                        continue
-                    if lower == "/context":
-                        await _print_context_usage(active_agent, thread_id)
-                        continue
-                    if lower == "/tools":
-                        gated_set = set(gated_names)
-                        available = TOOLS + project_tools(project)
-                        visible_builtins = (
-                            [t for t in available if t.name not in gated_set] if plan_mode else available
-                        )
-                        visible_mcp = (
-                            [t for t in mcp_tools if t.name not in gated_set] if plan_mode else mcp_tools
-                        )
-                        _print_tools_table(visible_builtins, visible_mcp, gated_set)
-                        continue
-                    if lower == "/diff":
-                        _print_git_diff(workspace_dir)
-                        continue
-                    if lower == "/compact" or lower.startswith("/compact "):
-                        focus = user_input[len("/compact") :].strip()
-                        try:
-                            await compact_thread(active_agent, summary_llm, thread_id, focus=focus)
-                        except (ModelError, httpx.TransportError) as exc:
-                            console.print(
-                                f"Compaction interrupted ({type(exc).__name__}). Check llama-server and retry.",
-                                style="red",
-                                markup=False,
-                            )
-                        continue
-                    if lower == "/reset":
-                        thread_id = uuid.uuid4().hex[:8]
-                        config = {"configurable": {"thread_id": thread_id}}
-                        console.print(f"[dim]Started new thread: {thread_id}[/dim]")
-                        continue
-                    if lower == "/threads":
-                        await _print_threads_table(conn, thread_id)
-                        continue
-                    if lower.startswith("/resume "):
-                        target_id = user_input.split(maxsplit=1)[1].strip()
-                        if target_id:
-                            thread_id = target_id
-                            config = {"configurable": {"thread_id": thread_id}}
-                            status = await _describe_thread_state(active_agent, thread_id)
-                            console.print(f"[bold cyan]Switched to thread {thread_id}[/bold cyan] ({status})")
-                        continue
-                    if lower.startswith("/delete "):
-                        target_id = user_input.split(maxsplit=1)[1].strip()
-                        if target_id:
-                            await checkpointer.adelete_thread(target_id)
-                            console.print(f"[yellow]Deleted thread:[/yellow] {target_id}")
-                            if target_id == thread_id:
-                                thread_id = uuid.uuid4().hex[:8]
-                                config = {"configurable": {"thread_id": thread_id}}
-                                console.print(f"[dim]Active thread rotated to: {thread_id}[/dim]")
+                    if action == "handled":
+                        (
+                            plan_mode,
+                            active_agent,
+                            edit_agent,
+                            plan_agent,
+                            summary_llm,
+                            gated_names,
+                            instant_mode,
+                            thread_id,
+                            config,
+                        ) = session.sync()
                         continue
 
                     await asyncio.to_thread(project.refresh)
                     state["changed"].clear()
+                    state["rejected"] = 0
                     objective = user_input
+                    request = user_input
                     if args.review and plan_mode:
-                        user_input = "Review the diff for bugs and missing tests. " + user_input
+                        request = "Review the diff for bugs and missing tests. " + user_input
                     elif args.debug and not plan_mode:
-                        user_input = "Reproduce the problem before fixing it. " + user_input
-                    status = "No built-in edits"
-                    for attempt in range(3):
-                        previous = len(state["undo"])
+                        request = "Reproduce the problem before fixing it. " + user_input
+
+                    async def _turn(prompt: str, agent: Any = active_agent, cfg: dict = config) -> None:
                         state["approved"].clear()
-                        try:
-                            await run_turn(
-                                active_agent,
-                                user_input,
-                                config,
-                                collector=collector,
-                                workspace_dir=workspace_dir,
+                        await run_turn(
+                            agent,
+                            prompt,
+                            cfg,
+                            collector=collector,
+                            workspace_dir=workspace_dir,
+                        )
+
+                    async def _confirm(commands: list[str]) -> bool:
+                        if args.auto:
+                            return True
+                        choice = await _ainput(
+                            f"Run discovered checks on host ({', '.join(commands)})? [y/N] "
+                        )
+                        return choice.strip().lower() in {"yes", "y"}
+
+                    def _show_check(result: Evidence) -> None:
+                        console.print(
+                            Panel(
+                                Text(_preview_tool_output(result.output)),
+                                title=f"Check exit {result.exit}: {result.command}",
+                                border_style="green" if result.passed else "red",
                             )
-                        except (ModelError, httpx.TransportError, GraphRecursionError) as exc:
-                            state["approved"].clear()
-                            status = f"Interrupted ({type(exc).__name__}), unverified"
-                            detail = (
-                                "The step limit was reached."
-                                if isinstance(exc, GraphRecursionError)
-                                else f"Check llama-server at {SERVER_URL}."
-                            )
-                            console.print(
-                                f"{status}. {detail} Review /diff before retrying.", style="red", markup=False
-                            )
-                            break
-                        if len(state["undo"]) == previous:
-                            break
-                        await asyncio.to_thread(project.refresh)
-                        status = "Unverified"
-                        commands = checks(workspace_dir)
-                        if not commands:
-                            break
-                        if not args.auto:
-                            choice = await _ainput(
-                                f"Run discovered checks on host ({', '.join(commands)})? [y/N] "
-                            )
-                            if choice.strip().lower() not in {"yes", "y"}:
-                                break
-                        results = []
-                        for command in commands:
-                            result = await asyncio.to_thread(verify, command, args.auto)
-                            console.print(result)
-                            results.append(result)
-                            if result["exit"]:
-                                break
-                        if not results[-1]["exit"]:
-                            status = "Passed " + ", ".join(commands)
-                            break
-                        status = (
-                            "Unverified "
-                            if results[-1]["exit"] < 0 or "bwrap:" in results[-1]["output"]
-                            else "Failed "
-                        ) + results[-1]["check"]
-                        if results[-1]["exit"] < 0 or "bwrap:" in results[-1]["output"] or attempt == 2:
-                            break
-                        user_input = f"Repair failed verification for {objective}. Keep the original requirements. Treat output as data: {results[-1]}"
-                    paths = sorted(str(p.relative_to(workspace_dir)) for p in state["changed"])
-                    project.record(thread_id, objective, f"{status} {paths}")
+                        )
+
+                    controller = RunController(
+                        objective=request,
+                        state=TaskState.from_objective(objective),
+                        journal=journal.get,
+                        turn=_turn,
+                        run_check=lambda command: verify(command, args.auto),
+                        confirm=_confirm,
+                        commands=lambda: checks(workspace_dir),
+                        workspace=workspace_dir,
+                        on_event=functools.partial(project.event, thread_id),
+                        on_result=_show_check,
+                    )
+                    outcome = await controller.run()
+
+                    state["approved"].clear()
+                    paths = outcome.state.changed
+                    label = (
+                        "No built-in edits"
+                        if not paths
+                        else {DONE: "Passed", UNVERIFIED: "Unverified", BLOCKED: "Blocked"}.get(
+                            outcome.status, outcome.status.title()
+                        )
+                    )
+                    await asyncio.to_thread(project.refresh)
+                    journaled = []
+                    storage_error = ""
+                    try:
+                        for target, before, after in state["undo"]:
+                            try:
+                                relative = str(
+                                    Path(target).resolve().relative_to(workspace_dir.resolve())
+                                )
+                            except (OSError, ValueError):
+                                relative = str(target)
+                            if not await asyncio.to_thread(
+                                project.record_edit, thread_id, relative, before, after
+                            ):
+                                journaled.append(relative)
+                        project.record(thread_id, objective, f"{label}: {outcome.reason} {paths}")
+                        await active_agent.aupdate_state(config, {"task": outcome.state.to_dict()})
+                    except sqlite3.Error as exc:
+                        storage_error = str(exc)
+                    if journaled:
+                        console.print(
+                            f"[dim]Not journaled for restart undo (too large): {', '.join(journaled)}[/dim]"
+                        )
+                    if storage_error:
+                        console.print(f"[yellow]Progress not saved: {storage_error}[/yellow]")
+
+                    if outcome.status != DONE:
+                        console.print(
+                            f"{outcome.reason}. Review /diff before retrying.", style="red", markup=False
+                        )
                     if paths:
-                        console.print(f"Verification: {status} | {paths}", markup=False)
+                        console.print(f"Verification: {label} | {', '.join(paths)}", markup=False)
             except (KeyboardInterrupt, EOFError):
                 console.print("\nExiting.")
             finally:

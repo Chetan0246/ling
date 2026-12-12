@@ -159,6 +159,58 @@ class TestAgentTools(unittest.TestCase):
             bin_file.write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00")
             self.assertIn("binary file", read_file.invoke({"path": str(bin_file)}).lower())
 
+    def test_list_files_hides_secret_names_and_symlinks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in (".env", ".env.local", "id_rsa", "server.pem", ".npmrc"):
+                (root / name).write_text("SECRET=1\n", encoding="utf-8")
+            (root / "app.py").write_text("print(1)\n", encoding="utf-8")
+            (root / "link").symlink_to("/etc/hostname")
+
+            self.assertEqual(list_files.invoke({"directory": str(root)}), "app.py")
+
+    def test_read_file_returns_only_the_requested_window(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "app.log"
+            target.write_text("\n".join(f"line{i}" for i in range(1, 51)) + "\n", encoding="utf-8")
+            self.assertEqual(
+                read_file.invoke({"path": str(target), "start_line": 3, "end_line": 4}),
+                "3: line3\n4: line4",
+            )
+
+    def test_edit_preserves_crlf_line_endings(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "win.py"
+            original = "def a():\r\n    return 1\r\n\r\ndef b():\r\n    return 2\r\n"
+            target.write_bytes(original.encode("utf-8"))
+
+            result = edit_file.invoke(
+                {"path": str(target), "old_text": "def b():\n    return 2", "new_text": "def b():\n    return 3"}
+            )
+            self.assertIn("line-ending-normalized", result)
+            updated = target.read_bytes().decode("utf-8")
+            self.assertEqual(updated.count("\r\n"), original.count("\r\n"))
+            self.assertIn("return 3", updated)
+
+    def test_destructive_shell_commands_are_blocked(self) -> None:
+        for command in (
+            "rm -rf /",
+            "rm -rf /*",
+            "rm -rf *",
+            "rm -rf ../other-repo",
+            "git clean -fdx",
+            "find . -name '*.py' -delete",
+        ):
+            self.assertIn("Blocked destructive", run_shell.invoke({"command": command}), command)
+        self.assertNotIn("Blocked destructive", run_shell.invoke({"command": "echo ok"}))
+
+    def test_search_rejects_option_like_glob(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            result = search_files.invoke(
+                {"pattern": "x", "directory": tmp, "glob": "--pre=/tmp/evil.sh"}
+            )
+            self.assertIn("must not start with '-'", result)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -16,7 +16,7 @@ from langchain_core.tools import tool
 from .language import query
 from .local_tools import diagnostics, structural_search
 from .project import allowed
-from .tools import _resolve_path
+from .tools import _resolve_path, journal
 
 PROFILES = {
     "current": (0.2, 50, None),
@@ -185,9 +185,12 @@ def project_tools(project):
     @tool
     def repo_map(
         query: str = "",
-        mode: Literal["map", "definition", "references", "outline"] = "map",
+        mode: Literal[
+            "map", "definition", "references", "outline", "dependencies", "dependents", "blast"
+        ] = "map",
     ) -> str:
-        """Rank relevant symbols, find exact definitions/references by name or outline a relative path."""
+        """Rank relevant symbols, find definitions/references by name, outline a relative path,
+        or list a path's imports (dependencies), importers (dependents), or change blast radius."""
         project.refresh()
         return project.lookup(query, mode)
 
@@ -457,7 +460,9 @@ class Router(AgentMiddleware):
             settings.update(extra_body=extra)
         key = (messages[last].id, prompt, self.project.path.stat().st_mtime_ns)
         if key != self.context_key:
-            self.context = self.project.lookup(prompt, limit=3200)
+            # Retrieval follows the active prompt plus files already changed in this run.
+            touched = sorted(self._touched_paths())
+            self.context = self.project.lookup(" ".join([prompt, *touched[:5]]), limit=3200)
             self.notes = self.project.notes(prompt)[:1200]
             self.context_key = key
         turn_parts = []
@@ -473,6 +478,20 @@ class Router(AgentMiddleware):
             routed_messages[-1] = _clone_with_suffix(routed_messages[-1], f"\n\n[Step role: {strategy}]")
         # Preserve request.system_message unchanged so llama-server keeps the KV prompt prefix across tool hops.
         return request.override(messages=routed_messages, tools=tools, model_settings=settings)
+
+    def _touched_paths(self) -> set[str]:
+        """Workspace-relative paths changed so far in this run."""
+        found: set[str] = set()
+        for item in (journal.get() or {}).get("changed", ()):
+            if not isinstance(item, Path):
+                continue
+            resolved = item.resolve()
+            found.add(
+                str(resolved.relative_to(self.project.root))
+                if resolved.is_relative_to(self.project.root)
+                else resolved.name
+            )
+        return found
 
     async def awrap_model_call(self, request, handler):
         return await handler(self.route(request))

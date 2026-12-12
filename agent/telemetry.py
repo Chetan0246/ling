@@ -198,7 +198,3 @@ def aggregate_calls(calls: list[CallTiming]) -> tuple[float, float, float, int]:
     avg_cache = round(statistics.mean(cache_vals), 1) if cache_vals else 0.0
     return avg_pp, avg_tg, avg_cache, max_prompt
 
-
-_LlamaTimingTransport = LlamaTimingTransport
-_parse_llama_response = parse_llama_response
-_aggregate_calls = aggregate_calls

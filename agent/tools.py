@@ -12,6 +12,7 @@ import subprocess
 import tempfile
 import textwrap
 import threading
+import time
 from contextvars import ContextVar
 from pathlib import Path
 
@@ -77,6 +78,10 @@ _CODE_FENCE_EXTENSIONS = frozenset(
 _DANGEROUS_SHELL_PATTERNS = (
     re.compile(r"\brm\s+-[a-zA-Z]*r[a-zA-Z]*f?\s+[\/~](?:\s|$)"),
     re.compile(r"\brm\s+-[a-zA-Z]*f[a-zA-Z]*r?\s+[\/~](?:\s|$)"),
+    re.compile(r"\brm\s+-[a-zA-Z]*[rf][a-zA-Z]*\s+(?!(?:-|--)[a-zA-Z])\S*\*"),
+    re.compile(r"\brm\s+-[a-zA-Z]*[rf][a-zA-Z]*\s+.*\.\./"),
+    re.compile(r"\bgit\s+clean\s+-[a-zA-Z]*[dx]"),
+    re.compile(r"\bfind\b.*\s-delete\b"),
     re.compile(r"\bmkfs(?:\.[a-zA-Z0-9]+)?\b"),
     re.compile(r"\bdd\s+if="),
     re.compile(r":\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:"),
@@ -316,15 +321,21 @@ def _fuzzy_replace(content: str, old_text: str, new_text: str) -> tuple[str, boo
     content_norm = content.replace("\r\n", "\n")
     old_norm = old_text.replace("\r\n", "\n")
     new_norm = new_text.replace("\r\n", "\n")
+    uses_crlf = "\r\n" in content
+
+    def _restore(text: str) -> str:
+        """Put back the original line endings so one edit never rewrites the file."""
+        return text.replace("\n", "\r\n") if uses_crlf else text
+
     norm_count = content_norm.count(old_norm)
     if norm_count == 1:
-        return content_norm.replace(old_norm, new_norm, 1), True, "line-ending-normalized"
+        return _restore(content_norm.replace(old_norm, new_norm, 1)), True, "line-ending-normalized"
     if norm_count > 1:
         return content, False, f"old_text matched {norm_count} times; provide more context."
 
     res_indent, count_indent = _match_indent(content_norm, old_norm, new_norm)
     if count_indent == 1 and res_indent is not None:
-        return res_indent, True, "indentation-normalized"
+        return _restore(res_indent), True, "indentation-normalized"
     if count_indent > 1:
         return content, False, f"old_text matched {count_indent} times; provide more context."
 
@@ -333,7 +344,7 @@ def _fuzzy_replace(content: str, old_text: str, new_text: str) -> tuple[str, boo
     if t_quotes != old_norm or c_quotes != content_norm:
         res_quotes, count_quotes = _match_indent(c_quotes, t_quotes, new_norm, splice_text=content_norm)
         if count_quotes == 1 and res_quotes is not None:
-            return res_quotes, True, "smart-quotes-normalized"
+            return _restore(res_quotes), True, "smart-quotes-normalized"
 
     return content, False, "old_text not found"
 
@@ -364,6 +375,22 @@ def _closest_lines_hint(content: str, old_text: str, max_hints: int = 3) -> str:
 def _is_ignored_dir(name: str) -> bool:
     """Return True if a directory name should be excluded from repo scans."""
     return name in IGNORED_DIRS or name.startswith(".env") or name.endswith(IGNORED_DIR_SUFFIXES)
+
+
+SECRET_NAMES = frozenset(
+    {"id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", ".netrc", ".pgpass", ".npmrc", ".pypirc"}
+)
+SECRET_SUFFIXES = (".pem", ".key", ".p12", ".pfx")
+
+
+def _is_secret_name(name: str) -> bool:
+    """Best-effort filter so secret file names never reach the model."""
+    return (
+        name.startswith(".env")
+        or name in SECRET_NAMES
+        or name in {"credentials", "credentials.json"}
+        or name.endswith(SECRET_SUFFIXES)
+    )
 
 
 def _format_search_results(matches: list[str], truncated: bool) -> str:
@@ -450,9 +477,15 @@ def _python_search(
     glob_filter = glob.strip()
     matches: list[str] = []
     truncated = False
+    deadline = time.monotonic() + SEARCH_TIMEOUT_SECONDS
 
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = sorted(d for d in dirnames if not _is_ignored_dir(d))
+        # A pathological regex can still stall inside one file; the deadline is checked per file.
+        if time.monotonic() > deadline:
+            matches.append(f"... (search timed out after {SEARCH_TIMEOUT_SECONDS}s)")
+            truncated = True
+            break
         for filename in sorted(filenames):
             file_path = Path(dirpath, filename)
             rel_path = file_path.relative_to(root).as_posix()
@@ -466,8 +499,7 @@ def _python_search(
                 if (
                     not file_path.is_file()
                     or file_path.is_symlink()
-                    or filename.startswith(".env")
-                    or filename.endswith((".pem", ".key"))
+                    or _is_secret_name(filename)
                 ):
                     continue
                 if file_path.stat().st_size > MAX_SEARCH_FILE_BYTES:
@@ -501,7 +533,7 @@ def _python_search(
 
 @tool
 def list_files(directory: str = ".") -> str:
-    """List relative file paths under a directory, skipping build/venv metadata (max 200 entries)."""
+    """List relative file paths under a directory, skipping build/venv metadata and secret files (max 200 entries)."""
     root = _resolve_path(directory)
     if not root.exists():
         return f"Error: Directory not found: {directory}"
@@ -514,8 +546,10 @@ def list_files(directory: str = ".") -> str:
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = sorted(d for d in dirnames if not _is_ignored_dir(d))
         for filename in sorted(filenames):
-            rel = Path(dirpath, filename).relative_to(root).as_posix()
-            entries.append(rel)
+            full = Path(dirpath, filename)
+            if _is_ignored_dir(filename) or _is_secret_name(filename) or full.is_symlink():
+                continue
+            entries.append(full.relative_to(root).as_posix())
             if len(entries) >= MAX_LIST_ENTRIES:
                 truncated = True
                 break
@@ -545,6 +579,8 @@ def search_files(
         return f"Error: Directory not found: {directory}"
     if not root.is_dir():
         return f"Error: Not a directory: {directory}"
+    if glob.strip().startswith("-"):
+        return "Error: glob must not start with '-'; pass a glob such as '*.py'."
 
     rg_bin = shutil.which("rg")
     if rg_bin:
@@ -567,10 +603,17 @@ def read_file(path: str, start_line: int = 1, end_line: int = 200) -> str:
         with target.open("rb") as fh:
             if b"\x00" in fh.read(1024):
                 return f"Error: {path} appears to be a binary file."
-        lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
+        # Read only the requested window so a huge log never fills memory.
+        selected: list[str] = []
+        with target.open(encoding="utf-8", errors="replace") as fh:
+            for idx, line in enumerate(fh, start=1):
+                if idx < start:
+                    continue
+                if idx > end:
+                    break
+                selected.append(f"{idx}: {line.rstrip(chr(10)).rstrip(chr(13))}")
     except OSError as exc:
         return f"Error reading {path}: {exc}"
-    selected = [f"{idx}: {line}" for idx, line in enumerate(lines[start - 1 : end], start=start)]
     output = "\n".join(selected) if selected else "(no lines in requested range)"
     if len(output) > MAX_READ_CHARS:
         return output[:MAX_READ_CHARS] + "\n... (truncated)"
