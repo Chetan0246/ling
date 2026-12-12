@@ -6,7 +6,7 @@ Local AI coding agent workspace tuned for an **AMD Ryzen 7 250 + Radeon 780M (`g
 
 - **Default Model:** `Ling-3.0-tiny-Q4_K_M.gguf` (~4.49 GiB; `7.9B` total / `1.3B` active MLA + MoE; override via `LING_GGUF_PATH` / `LING_MODEL_NAME`)
 - **Inference Engine:** Upstream `llama.cpp` (`llama-server`) built with `-DGGML_VULKAN=ON -DGGML_NATIVE=ON -DLLAMA_OPENSSL=ON` (`99` layers offloaded to `Vulkan0`)
-- **Context & KV Cache:** `-c 131072 -ctk f16 -ctv f16 -kvu -b 2048 -ub 512 --cache-prompt --cache-reuse 64 --no-reasoning-preserve --no-webui` (~5.67 GiB GTT delta @ 128K native context; lossless `f16` KV avoids ~40% RADV `q8_0` dequantization prefill penalty)
+- **Context & KV Cache:** `-c 131072 -ctk f16 -ctv f16 -kvu -b 2048 -ub 512 --cache-prompt --cache-reuse 64 --no-reasoning-preserve --no-webui` (~5.67 GiB total @ 128K native: `4,594.21 MiB` weights + `864.00 MiB` MLA KV + `19.27 MiB` KDA recurrent + `331.64 MiB` compute/output; lossless `f16` KV avoids ~40% RADV `q8_0` dequantization prefill penalty)
 - **Kernel & Power Tuning:** `ttm.pages_limit=2883584` (11 GiB GTT cap), Fedora `tuned-adm` `throughput-performance` profile
 - **Sampling & Tool Calling:** `temperature=0.1/0.2`, `top_k=50`, `repeat_penalty=1.05`, `--jinja`, toggleable thinking (`--instant` / `/think`)
 
@@ -59,6 +59,8 @@ To run interactively without `systemd`:
 ```bash
 ./scripts/start_server.sh
 ```
+
+A one-click Desktop launcher is also kept in [scripts/start_desktop.sh](scripts/start_desktop.sh) (installed at `~/Desktop/start-ling-model.sh`, opens Konsole automatically when double-clicked from GUI and checks if port `8080` is already healthy).
 
 `start_server.sh` uses `~/models/Ling-3.0-tiny-Q4_K_M.gguf` if present (override with `LING_GGUF_PATH` / `LING_MODEL_NAME`, falling back to `~/Downloads/LFM2.5-24B-A2B-QAD-Q2_K_L.gguf` or Hugging Face `-hf inclusionAI/Ling-3.0-tiny-GGUF:Q4_K_M`).
 
