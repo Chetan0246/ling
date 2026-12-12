@@ -376,7 +376,6 @@ async def run_suite(args: argparse.Namespace) -> int:
                         check=True,
                         capture_output=True,
                     )
-                    await asyncio.to_thread(fixtures.prepare_multifile_task, sandbox)
                     project.refresh()
                     reply, snap, calls = await _run_benchmark_turn(
                         agent,
