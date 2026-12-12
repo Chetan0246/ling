@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import fnmatch
+import json
 import os
 import re
 import shutil
 import subprocess
+import tempfile
+import textwrap
 from pathlib import Path
 
 from langchain_core.tools import tool
 
-IGNORED_DIRS = frozenset({".git", ".venv", "vendor", "__pycache__", ".lfm_agent"})
+IGNORED_DIRS = frozenset({".git", ".venv", "vendor", "__pycache__", ".ling_agent", ".lfm_agent"})
 IGNORED_DIR_SUFFIXES = (".egg-info",)
 MAX_LIST_ENTRIES = 200
 MAX_READ_CHARS = 12_000
@@ -23,10 +26,236 @@ SEARCH_TIMEOUT_SECONDS = 15
 MAX_SHELL_CHARS = 4_000
 SHELL_TIMEOUT_SECONDS = 20
 
+_CODE_FENCE_EXTENSIONS = frozenset(
+    {
+        ".py",
+        ".sh",
+        ".bash",
+        ".json",
+        ".js",
+        ".mjs",
+        ".cjs",
+        ".ts",
+        ".tsx",
+        ".jsx",
+        ".html",
+        ".css",
+        ".c",
+        ".cpp",
+        ".rs",
+        ".go",
+        ".yaml",
+        ".yml",
+    }
+)
+_DANGEROUS_SHELL_PATTERNS = (
+    re.compile(r"\brm\s+-[a-zA-Z]*r[a-zA-Z]*f?\s+[\/~](?:\s|$)"),
+    re.compile(r"\brm\s+-[a-zA-Z]*f[a-zA-Z]*r?\s+[\/~](?:\s|$)"),
+    re.compile(r"\bmkfs(?:\.[a-zA-Z0-9]+)?\b"),
+    re.compile(r"\bdd\s+if="),
+    re.compile(r":\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:"),
+    re.compile(r"\b(?:shutdown|reboot|poweroff)\b|\binit\s+0\b"),
+)
+
+
+def _clean_path(raw_path: str) -> str:
+    """Strip surrounding quotes, backticks, leading @-mentions, and whitespace."""
+    s = str(raw_path).strip().strip("\"'`")
+    if s.startswith("@"):
+        s = s[1:].strip()
+    return s.strip("\"'`")
+
 
 def _resolve_path(raw_path: str) -> Path:
-    """Expand user home and normalize path."""
-    return Path(raw_path).expanduser().resolve()
+    """Clean, expand user home, and normalize path."""
+    return Path(_clean_path(raw_path)).expanduser().resolve()
+
+
+def _strip_code_fences(text: str) -> str:
+    """Strip outer markdown code fences accidentally emitted around file contents."""
+    if not text:
+        return ""
+    stripped = text.strip()
+    match = re.match(r"^`{3,}[a-zA-Z0-9_-]*\r?\n([\s\S]*?)\r?\n?`{3,}$", stripped)
+    if match:
+        return match.group(1)
+    match_inline = re.match(r"^`{3,}[a-zA-Z0-9_-]*\s*([\s\S]*?)\s*`{3,}$", stripped)
+    if match_inline:
+        return match_inline.group(1)
+    return text
+
+
+def _normalize_smart_quotes(text: str) -> str:
+    """Normalize curly quotes to standard ASCII quotes for fuzzy edit matching."""
+    return (
+        text.replace("\u201c", '"')
+        .replace("\u201d", '"')
+        .replace("\u2018", "'")
+        .replace("\u2019", "'")
+        .replace("\u00ab", '"')
+        .replace("\u00bb", '"')
+    )
+
+
+def _atomic_write_text(target: Path, content: str) -> None:
+    """Atomically write UTF-8 text via temp file + rename, preserving mode if existing."""
+    orig_mode = target.stat().st_mode if target.exists() else None
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            dir=target.parent,
+            delete=False,
+            encoding="utf-8",
+        ) as tf:
+            tf.write(content)
+            temp_path = Path(tf.name)
+        if orig_mode is not None:
+            os.chmod(temp_path, orig_mode)
+        temp_path.replace(target)
+    except OSError:
+        if temp_path is not None and temp_path.exists():
+            temp_path.unlink(missing_ok=True)
+        raise
+
+
+def _validate_syntax(target: Path) -> str | None:
+    """Run lightweight syntax validation for .py, .json, .sh/.bash, and .js/.mjs files."""
+    suffix = target.suffix.lower()
+    if suffix == ".py":
+        try:
+            source = target.read_text(encoding="utf-8")
+            compile(source, str(target), "exec", dont_inherit=True)
+        except SyntaxError as exc:
+            return f"\nWarning: Python syntax error in {target.name} (line {exc.lineno}): {exc.msg}"
+        except OSError:
+            return None
+    elif suffix == ".json":
+        try:
+            json.loads(target.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            return f"\nWarning: JSON syntax error in {target.name}: {exc}"
+        except OSError:
+            return None
+    elif suffix in {".sh", ".bash"}:
+        bash_bin = shutil.which("bash")
+        if bash_bin:
+            try:
+                proc = subprocess.run(
+                    [bash_bin, "-n", str(target)],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                    check=False,
+                )
+                if proc.returncode != 0:
+                    err = proc.stderr.strip() or "syntax error"
+                    return f"\nWarning: Shell syntax error in {target.name}: {err}"
+            except (OSError, subprocess.TimeoutExpired):
+                return None
+    elif suffix in {".js", ".mjs"}:
+        node_bin = shutil.which("node")
+        if node_bin:
+            try:
+                proc = subprocess.run(
+                    [node_bin, "--check", str(target)],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                    check=False,
+                )
+                if proc.returncode != 0:
+                    err_lines = (proc.stderr or proc.stdout).strip().splitlines()[:4]
+                    return f"\nWarning: JS syntax error in {target.name}: {' | '.join(err_lines)}"
+            except (OSError, subprocess.TimeoutExpired):
+                return None
+    return None
+
+
+def _match_indent(
+    content_text: str,
+    target_text: str,
+    replacement_text: str,
+    splice_text: str | None = None,
+) -> tuple[str | None, int]:
+    """Match target_text line-by-line ignoring leading whitespace and preserve target indentation."""
+    c_lines = content_text.splitlines(keepends=True)
+    base_lines = splice_text.splitlines(keepends=True) if splice_text is not None else c_lines
+    t_lines = target_text.splitlines()
+    t_stripped = [line.strip() for line in t_lines if line.strip()]
+    if not t_stripped or len(t_lines) > len(c_lines):
+        return None, 0
+
+    matches: list[int] = []
+    for idx in range(len(c_lines) - len(t_lines) + 1):
+        window = [c_lines[idx + j].strip() for j in range(len(t_lines)) if c_lines[idx + j].strip()]
+        if window == t_stripped:
+            matches.append(idx)
+
+    if len(matches) != 1:
+        return None, len(matches)
+
+    idx = matches[0]
+    first_line = base_lines[idx]
+    orig_indent = first_line[: len(first_line) - len(first_line.lstrip())]
+    dedented_repl = textwrap.dedent(replacement_text)
+    adjusted_repl = [
+        (orig_indent + line if line.strip() else line)
+        for line in dedented_repl.splitlines(keepends=True)
+    ]
+    if (
+        adjusted_repl
+        and base_lines[idx + len(t_lines) - 1].endswith("\n")
+        and not adjusted_repl[-1].endswith("\n")
+    ):
+        adjusted_repl[-1] += "\n"
+    updated = "".join(base_lines[:idx]) + "".join(adjusted_repl) + "".join(base_lines[idx + len(t_lines) :])
+    return updated, 1
+
+
+def _fuzzy_replace(content: str, old_text: str, new_text: str) -> tuple[str, bool, str]:
+    """Apply 4-tier replacement: exact, CRLF/LF normalized, indentation-tolerant, smart-quote."""
+    if not old_text:
+        return content, False, "old_text must not be empty."
+
+    if (new_text.strip().startswith("```") or new_text.strip().startswith("`")) and not old_text.strip().startswith("`"):
+        new_text = _strip_code_fences(new_text)
+
+    if old_text == new_text:
+        return content, False, "old_text and new_text are identical."
+
+    exact_count = content.count(old_text)
+    if exact_count == 1:
+        return content.replace(old_text, new_text, 1), True, "exact"
+    if exact_count > 1:
+        return content, False, f"old_text matched {exact_count} times; provide more context."
+
+    content_norm = content.replace("\r\n", "\n")
+    old_norm = old_text.replace("\r\n", "\n")
+    new_norm = new_text.replace("\r\n", "\n")
+    norm_count = content_norm.count(old_norm)
+    if norm_count == 1:
+        return content_norm.replace(old_norm, new_norm, 1), True, "line-ending-normalized"
+    if norm_count > 1:
+        return content, False, f"old_text matched {norm_count} times; provide more context."
+
+    res_indent, count_indent = _match_indent(content_norm, old_norm, new_norm)
+    if count_indent == 1 and res_indent is not None:
+        return res_indent, True, "indentation-normalized"
+    if count_indent > 1:
+        return content, False, f"old_text matched {count_indent} times; provide more context."
+
+    c_quotes = _normalize_smart_quotes(content_norm)
+    t_quotes = _normalize_smart_quotes(old_norm)
+    if t_quotes != old_norm or c_quotes != content_norm:
+        res_quotes, count_quotes = _match_indent(c_quotes, t_quotes, new_norm, splice_text=content_norm)
+        if count_quotes == 1 and res_quotes is not None:
+            return res_quotes, True, "smart-quotes-normalized"
+
+    return content, False, "old_text not found"
 
 
 def _is_ignored_dir(name: str) -> bool:
@@ -222,6 +451,9 @@ def read_file(path: str, start_line: int = 1, end_line: int = 200) -> str:
     start = max(1, start_line)
     end = max(start, end_line)
     try:
+        with target.open("rb") as fh:
+            if b"\x00" in fh.read(1024):
+                return f"Error: {path} appears to be a binary file."
         lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError as exc:
         return f"Error reading {path}: {exc}"
@@ -239,18 +471,22 @@ def read_file(path: str, start_line: int = 1, end_line: int = 200) -> str:
 def write_file(path: str, content: str) -> str:
     """Create or overwrite a UTF-8 text file, creating parent directories if needed."""
     target = _resolve_path(path)
+    if target.exists() and target.is_dir():
+        return f"Error: {path} is a directory, not a file."
+    cleaned = _strip_code_fences(content) if target.suffix.lower() in _CODE_FENCE_EXTENSIONS else content
     try:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(content, encoding="utf-8")
+        _atomic_write_text(target, cleaned)
     except OSError as exc:
         return f"Error writing {path}: {exc}"
-    line_count = len(content.splitlines())
-    return f"Wrote {len(content)} chars ({line_count} lines) to {path}"
+    line_count = len(cleaned.splitlines())
+    msg = f"Wrote {len(cleaned)} chars ({line_count} lines) to {path}"
+    syntax_warning = _validate_syntax(target)
+    return f"{msg}{syntax_warning}" if syntax_warning else msg
 
 
 @tool
 def edit_file(path: str, old_text: str, new_text: str) -> str:
-    """Replace an exact, unique occurrence of old_text with new_text in a UTF-8 file. Always use this instead of run_shell to modify existing files."""
+    """Replace an exact (or whitespace/indent-normalized) unique occurrence of old_text with new_text in a UTF-8 file."""
     if not old_text:
         return "Error: old_text must not be empty."
 
@@ -261,31 +497,38 @@ def edit_file(path: str, old_text: str, new_text: str) -> str:
         return f"Error: Not a file: {path}"
 
     try:
+        with target.open("rb") as fh:
+            if b"\x00" in fh.read(1024):
+                return f"Error: {path} appears to be a binary file."
         original = target.read_text(encoding="utf-8")
     except (UnicodeDecodeError, OSError) as exc:
         return f"Error reading {path}: {exc}"
 
-    occurrences = original.count(old_text)
-    if occurrences == 0:
-        return f"Error: old_text not found in {path}"
-    if occurrences > 1:
-        return f"Error: old_text matched {occurrences} times in {path}; provide more context."
+    updated, matched, method = _fuzzy_replace(original, old_text, new_text)
+    if not matched:
+        return f"Error: {method} in {path}"
 
-    updated = original.replace(old_text, new_text, 1)
     try:
-        target.write_text(updated, encoding="utf-8")
+        _atomic_write_text(target, updated)
     except OSError as exc:
         return f"Error writing {path}: {exc}"
-    return f"Updated {path} (1 replacement)."
+    msg = f"Updated {path} (1 replacement, matched via {method})."
+    syntax_warning = _validate_syntax(target)
+    return f"{msg}{syntax_warning}" if syntax_warning else msg
 
 
 @tool
 def run_shell(command: str) -> str:
     """Run tests, linters, builds, or CLI commands (20s timeout); never use run_shell to create or edit files — use edit_file or write_file instead."""
+    if os.getenv("LING_ALLOW_UNSAFE_SHELL") != "1" and os.getenv("LFM_ALLOW_UNSAFE_SHELL") != "1":
+        for pattern in _DANGEROUS_SHELL_PATTERNS:
+            if pattern.search(command):
+                return "Error: Blocked destructive shell command (set LING_ALLOW_UNSAFE_SHELL=1 to override)."
     try:
         proc = subprocess.run(
             command,
             shell=True,
+            stdin=subprocess.DEVNULL,
             check=False,
             capture_output=True,
             text=True,

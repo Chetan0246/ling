@@ -5,5 +5,6 @@ vendor/
 .pytest_cache/
 .ruff_cache/
 *.egg-info/
+.ling_agent/
 .lfm_agent/
 eval_results/

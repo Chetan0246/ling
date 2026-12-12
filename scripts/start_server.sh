@@ -4,7 +4,14 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 SERVER_BIN="${ROOT_DIR}/vendor/llama.cpp/build/bin/llama-server"
-LOCAL_GGUF="${LFM_GGUF_PATH:-$HOME/Downloads/LFM2.5-24B-A2B-QAD-Q2_K_L.gguf}"
+LOCAL_GGUF="${LING_GGUF_PATH:-${LFM_GGUF_PATH:-${LFM_MODEL_PATH:-$HOME/models/Ling-3.0-tiny-Q4_K_M.gguf}}}"
+FALLBACK_GGUF="$HOME/Downloads/LFM2.5-24B-A2B-QAD-Q2_K_L.gguf"
+MODEL_ALIAS="${LING_MODEL_NAME:-${LFM_MODEL_NAME:-Ling-3.0-tiny-Q4_K_M}}"
+KV_TYPE="${LLAMA_KV_TYPE:-f16}"
+CONTEXT_LEN="${LLAMA_CONTEXT:-32768}"
+BATCH_SIZE="${LLAMA_BATCH:-2048}"
+UBATCH_SIZE="${LLAMA_UBATCH:-512}"
+THREADS="${LLAMA_THREADS:-8}"
 EXPECTED_PAGES_LIMIT=2883584
 
 if [[ ! -x "${SERVER_BIN}" ]]; then
@@ -33,25 +40,38 @@ fi
 
 MODEL_ARGS=()
 if [[ -f "${LOCAL_GGUF}" ]]; then
-  echo "Using local GGUF model: ${LOCAL_GGUF}"
-  MODEL_ARGS=(-m "${LOCAL_GGUF}" -a "LFM2.5-24B-A2B-QAD-Q2_K_L")
+  echo "Using local GGUF model: ${LOCAL_GGUF} (alias: ${MODEL_ALIAS})"
+  MODEL_ARGS=(-m "${LOCAL_GGUF}" -a "${MODEL_ALIAS}")
+elif [[ -z "${LFM_GGUF_PATH:-}" && -z "${LFM_MODEL_PATH:-}" && -f "${FALLBACK_GGUF}" ]]; then
+  echo "Primary model not found; falling back to ${FALLBACK_GGUF}"
+  MODEL_ARGS=(-m "${FALLBACK_GGUF}" -a "${LFM_MODEL_NAME:-LFM2.5-24B-A2B-QAD-Q2_K_L}")
 else
   echo "Local GGUF not found at ${LOCAL_GGUF}; falling back to Hugging Face download."
-  MODEL_ARGS=(-hf "LiquidAI/LFM2.5-24B-A2B-GGUF:QAD-Q2_K_L")
+  MODEL_ARGS=(-hf "inclusionAI/Ling-3.0-tiny-GGUF:Q4_K_M" -a "${MODEL_ALIAS}")
 fi
 
+EXTRA_ARGS=()
+if [[ -n "${LLAMA_EXTRA_ARGS:-}" ]]; then
+  # shellcheck disable=SC2206
+  EXTRA_ARGS=(${LLAMA_EXTRA_ARGS})
+fi
+
+# Radeon 780M Vulkan RADV tuning: lossless f16 KV avoids ~40% q8_0 dequant prefill penalty.
 exec "${SERVER_BIN}" \
   "${MODEL_ARGS[@]}" \
   -ngl 99 \
   -fa on \
   -np 1 \
-  -c 32768 \
-  -b 2048 -ub 2048 \
-  -ctk q8_0 -ctv q8_0 \
+  -kvu \
+  -c "${CONTEXT_LEN}" \
+  -b "${BATCH_SIZE}" -ub "${UBATCH_SIZE}" \
+  --threads "${THREADS}" -tb "${THREADS}" \
+  -ctk "${KV_TYPE}" -ctv "${KV_TYPE}" \
   --jinja \
   --no-reasoning-preserve \
-  --reasoning-budget-message $'\nOkay, I have enough details to write the response.\n' \
-  --cache-reuse 256 \
-  --spec-type ngram-mod \
+  --cache-prompt \
+  --cache-reuse 64 \
+  --no-webui \
   --temp 0.1 --top-k 50 --repeat-penalty 1.05 \
-  --host 127.0.0.1 --port 8080
+  --host 127.0.0.1 --port 8080 \
+  "${EXTRA_ARGS[@]}"

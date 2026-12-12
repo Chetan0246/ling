@@ -1,7 +1,7 @@
 [project]
-name = "lfm-coding-agent"
-version = "0.1.0"
-description = "Local AI coding agent powered by LFM2.5-24B-A2B on AMD Radeon 780M (Vulkan RADV) and LangChain 1.x"
+name = "ling"
+version = "1.2.0"
+description = "Local AI coding agent powered by Ling-3.0-tiny on AMD Radeon 780M (Vulkan RADV) and LangChain 1.x"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
@@ -23,8 +23,9 @@ dev = [
 ]
 
 [project.scripts]
-lfm-agent = "agent.main:main"
-lfm-benchmark = "agent.benchmark:main"
+ling = "agent.main:main"
+ling-agent = "agent.main:main"
+ling-benchmark = "agent.benchmark:main"
 
 [build-system]
 requires = ["setuptools>=68.0"]

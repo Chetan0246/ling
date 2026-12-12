@@ -21,7 +21,7 @@ class TestAgentTools(unittest.TestCase):
     def test_list_files_filters_ignored_dirs(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            for ignored in (".git", ".venv", "vendor", "__pycache__", ".lfm_agent", "pkg.egg-info"):
+            for ignored in (".git", ".venv", "vendor", "__pycache__", ".ling_agent", ".lfm_agent", "pkg.egg-info"):
                 (root / ignored).mkdir()
                 (root / ignored / "skip.txt").write_text("skip\n", encoding="utf-8")
             (root / "src").mkdir()
@@ -100,6 +100,46 @@ class TestAgentTools(unittest.TestCase):
         capped = run_shell.invoke({"command": "python3 -c 'print(\"x\" * 5000)'"})
         self.assertIn("truncated", capped)
         self.assertLessEqual(len(capped), 4100)
+
+        blocked = run_shell.invoke({"command": "rm -rf /"})
+        self.assertIn("Blocked destructive shell command", blocked)
+
+    def test_poka_yoke_fences_fuzzy_edit_binary_and_syntax_gates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            py_file = root / "app.py"
+
+            res = write_file.invoke(
+                {
+                    "path": f"  '{py_file}'  ",
+                    "content": "```python\nclass Calc:\n    def add(self, a, b):\n        return a + b\n```",
+                }
+            )
+            self.assertNotIn("```", py_file.read_text(encoding="utf-8"))
+            self.assertNotIn("Warning:", res)
+
+            # Indentation-normalized edit_file preserves target indentation
+            edited = edit_file.invoke(
+                {
+                    "path": str(py_file),
+                    "old_text": "def add(self, a, b):\n    return a + b",
+                    "new_text": "def add(self, a, b):\n    total = a + b\n    return total",
+                }
+            )
+            self.assertIn("indentation-normalized", edited)
+            self.assertIn(
+                "    def add(self, a, b):\n        total = a + b\n        return total",
+                py_file.read_text(encoding="utf-8"),
+            )
+
+            # Broken Python syntax triggers a warning without polluting __pycache__
+            bad = write_file.invoke({"path": str(py_file), "content": "def broken(:\n"})
+            self.assertIn("Python syntax error", bad)
+
+            # Binary files are blocked on read_file
+            bin_file = root / "bin.dat"
+            bin_file.write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00")
+            self.assertIn("binary file", read_file.invoke({"path": str(bin_file)}).lower())
 
 
 if __name__ == "__main__":

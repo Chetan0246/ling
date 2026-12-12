@@ -19,6 +19,7 @@ from agent.main import (
     _find_outside_workspace_paths,
     build_agent_session,
     detect_workspace,
+    get_workspace_overview,
     load_repo_instructions,
     parse_args,
     resolve_checkpoint_db,
@@ -53,16 +54,18 @@ class TestAgentCore(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             ws = Path(tmp)
             old_xdg = os.environ.get("XDG_STATE_HOME")
-            old_db = os.environ.get("LFM_CHECKPOINT_DB")
+            old_ling_db = os.environ.get("LING_CHECKPOINT_DB")
+            old_lfm_db = os.environ.get("LFM_CHECKPOINT_DB")
             try:
                 os.environ["XDG_STATE_HOME"] = str(ws / "xdg")
+                os.environ.pop("LING_CHECKPOINT_DB", None)
                 os.environ.pop("LFM_CHECKPOINT_DB", None)
 
                 xdg_db = resolve_checkpoint_db(ws, None)
-                self.assertIn("lfm-agent/repos/", xdg_db.as_posix())
+                self.assertIn("ling/repos/", xdg_db.as_posix())
                 self.assertEqual(xdg_db.name, "checkpoints.sqlite")
 
-                os.environ["LFM_CHECKPOINT_DB"] = str(ws / "env.sqlite")
+                os.environ["LING_CHECKPOINT_DB"] = str(ws / "env.sqlite")
                 self.assertEqual(resolve_checkpoint_db(ws, None), (ws / "env.sqlite").resolve())
 
                 explicit = resolve_checkpoint_db(ws, str(ws / "cli.sqlite"))
@@ -72,10 +75,14 @@ class TestAgentCore(unittest.TestCase):
                     os.environ.pop("XDG_STATE_HOME", None)
                 else:
                     os.environ["XDG_STATE_HOME"] = old_xdg
-                if old_db is None:
+                if old_ling_db is None:
+                    os.environ.pop("LING_CHECKPOINT_DB", None)
+                else:
+                    os.environ["LING_CHECKPOINT_DB"] = old_ling_db
+                if old_lfm_db is None:
                     os.environ.pop("LFM_CHECKPOINT_DB", None)
                 else:
-                    os.environ["LFM_CHECKPOINT_DB"] = old_db
+                    os.environ["LFM_CHECKPOINT_DB"] = old_lfm_db
 
     def test_load_repo_instructions_truncates(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -152,6 +159,21 @@ class TestAgentCore(unittest.TestCase):
         msgs = snap.values.get("messages", [])
         self.assertEqual(len(msgs), 1)
         self.assertEqual(msgs[0].content, "persisted")
+
+    def test_instant_flag_workspace_overview_and_thinking_kwargs(self) -> None:
+        args = parse_args(["--instant", "--plan"])
+        self.assertTrue(args.instant)
+        self.assertTrue(args.plan)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            (ws / ".git").mkdir()
+            (ws / "src").mkdir()
+            (ws / "README.md").write_text("# Demo\n", encoding="utf-8")
+            overview = get_workspace_overview(ws)
+            self.assertIn("README.md", overview)
+            self.assertIn("src/", overview)
+            self.assertNotIn(".git", overview)
 
 
 if __name__ == "__main__":

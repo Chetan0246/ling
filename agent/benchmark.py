@@ -300,7 +300,7 @@ async def run_suite(args: argparse.Namespace) -> int:
     collector = TimingCollector()
     results: list[TaskResult] = []
 
-    with tempfile.TemporaryDirectory(prefix="lfm_eval_") as tmp_dir:
+    with tempfile.TemporaryDirectory(prefix="ling_eval_") as tmp_dir:
         sandbox = Path(tmp_dir).resolve()
         db_path = sandbox / ".eval_checkpoints.sqlite"
         _create_sandbox_repo(sandbox)
@@ -336,7 +336,7 @@ async def run_suite(args: argparse.Namespace) -> int:
                         f"Server: {SERVER_URL}\n"
                         f"Sandbox: {sandbox}\n"
                         f"Tools: {len(TOOLS)} built-in + {len(mcp_tools)} MCP ({', '.join(connected_mcp) or 'none'})",
-                        title="lfm-coding-agent Benchmark Suite",
+                        title="Ling Coding Agent Benchmark Suite",
                         border_style="blue",
                     )
                 )
@@ -747,7 +747,7 @@ def _render_report(results: list[TaskResult], all_calls: list[CallTiming]) -> No
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Evaluate and benchmark lfm-coding-agent.")
+    parser = argparse.ArgumentParser(description="Evaluate and benchmark the Ling local coding agent.")
     parser.add_argument(
         "--tasks",
         default="",

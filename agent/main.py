@@ -1,4 +1,4 @@
-"""Interactive local coding agent CLI backed by LFM2.5-24B-A2B on llama-server."""
+"""Interactive local coding agent CLI backed by Ling-3.0-tiny / LFM2.5 on llama-server."""
 
 from __future__ import annotations
 
@@ -51,21 +51,31 @@ from agent.mcp_client import is_mutating_mcp_tool, open_mcp_tools
 from agent.telemetry import LlamaTimingTransport, TimingCollector, aggregate_calls
 from agent.tools import TOOLS
 
-SERVER_URL = os.getenv("LFM_SERVER_URL", "http://127.0.0.1:8080")
-MODEL_NAME = os.getenv("LFM_MODEL_NAME", "LFM2.5-24B-A2B-QAD-Q2_K_L")
 
-# Context budget for LFM2.5-24B-A2B at llama-server -c 32768 (overridable via env)
-CONTEXT_WINDOW_TOKENS = int(os.getenv("LFM_CONTEXT_LIMIT", "32768"))
-TOOL_PRUNE_TRIGGER_TOKENS = int(os.getenv("LFM_TOOL_PRUNE_TOKENS", "16000"))
-TOOL_PRUNE_MIN_RECLAIM = int(os.getenv("LFM_TOOL_PRUNE_RECLAIM", "4000"))
-TOOL_PRUNE_KEEP_RECENT = int(os.getenv("LFM_TOOL_PRUNE_KEEP", "4"))
-SUMMARY_TRIGGER_TOKENS = int(os.getenv("LFM_SUMMARY_TRIGGER_TOKENS", "22000"))
-SUMMARY_KEEP_TOKENS = int(os.getenv("LFM_SUMMARY_KEEP_TOKENS", "6000"))
-SUMMARY_INPUT_TRIM_TOKENS = int(os.getenv("LFM_SUMMARY_INPUT_TRIM", "10000"))
-SUMMARY_MAX_OUTPUT_TOKENS = int(os.getenv("LFM_SUMMARY_MAX_TOKENS", "2048"))
-SUMMARY_THINKING_BUDGET = int(os.getenv("LFM_SUMMARY_THINKING_BUDGET", "512"))
-MANUAL_COMPACT_KEEP_TOKENS = int(os.getenv("LFM_COMPACT_KEEP_TOKENS", "2000"))
-AGENTS_MD_MAX_CHARS = int(os.getenv("LFM_AGENTS_MD_MAX_CHARS", "2000"))
+def _env(primary: str, legacy: str, default: str) -> str:
+    """Read primary env var with backward-compatible fallback to legacy var."""
+    val = os.getenv(primary, "").strip()
+    if val:
+        return val
+    legacy_val = os.getenv(legacy, "").strip()
+    return legacy_val if legacy_val else default
+
+
+SERVER_URL = _env("LING_SERVER_URL", "LFM_SERVER_URL", "http://127.0.0.1:8080")
+MODEL_NAME = _env("LING_MODEL_NAME", "LFM_MODEL_NAME", "Ling-3.0-tiny-Q4_K_M")
+
+# Context budget at llama-server -c 32768 (overridable via env)
+CONTEXT_WINDOW_TOKENS = int(_env("LING_CONTEXT_LIMIT", "LFM_CONTEXT_LIMIT", "32768"))
+TOOL_PRUNE_TRIGGER_TOKENS = int(_env("LING_TOOL_PRUNE_TOKENS", "LFM_TOOL_PRUNE_TOKENS", "16000"))
+TOOL_PRUNE_MIN_RECLAIM = int(_env("LING_TOOL_PRUNE_RECLAIM", "LFM_TOOL_PRUNE_RECLAIM", "4000"))
+TOOL_PRUNE_KEEP_RECENT = int(_env("LING_TOOL_PRUNE_KEEP", "LFM_TOOL_PRUNE_KEEP", "4"))
+SUMMARY_TRIGGER_TOKENS = int(_env("LING_SUMMARY_TRIGGER_TOKENS", "LFM_SUMMARY_TRIGGER_TOKENS", "22000"))
+SUMMARY_KEEP_TOKENS = int(_env("LING_SUMMARY_KEEP_TOKENS", "LFM_SUMMARY_KEEP_TOKENS", "6000"))
+SUMMARY_INPUT_TRIM_TOKENS = int(_env("LING_SUMMARY_INPUT_TRIM", "LFM_SUMMARY_INPUT_TRIM", "10000"))
+SUMMARY_MAX_OUTPUT_TOKENS = int(_env("LING_SUMMARY_MAX_TOKENS", "LFM_SUMMARY_MAX_TOKENS", "2048"))
+SUMMARY_THINKING_BUDGET = int(_env("LING_SUMMARY_THINKING_BUDGET", "LFM_SUMMARY_THINKING_BUDGET", "512"))
+MANUAL_COMPACT_KEEP_TOKENS = int(_env("LING_COMPACT_KEEP_TOKENS", "LFM_COMPACT_KEEP_TOKENS", "2000"))
+AGENTS_MD_MAX_CHARS = int(_env("LING_AGENTS_MD_MAX_CHARS", "LFM_AGENTS_MD_MAX_CHARS", "2000"))
 
 _UNICODE_HYPHENS = str.maketrans(
     {"\u2010": "-", "\u2011": "-", "\u2012": "-", "\u2013": "-", "\u2212": "-"}
@@ -158,12 +168,31 @@ def load_repo_instructions(
     return text
 
 
+def get_workspace_overview(workspace_dir: Path, max_entries: int = 25) -> str:
+    """Return a compact top-level directory listing to avoid blind discovery roundtrips."""
+    skip = {".git", ".venv", "vendor", "__pycache__", ".lfm_agent", "node_modules"}
+    try:
+        entries = sorted(
+            name
+            for name in os.listdir(workspace_dir)
+            if name not in skip and not name.startswith(".") and not name.endswith(".egg-info")
+        )
+    except OSError:
+        return ""
+    if not entries:
+        return "(empty directory)"
+    formatted = [f"{name}/" if (workspace_dir / name).is_dir() else name for name in entries[:max_entries]]
+    if len(entries) > max_entries:
+        formatted.append(f"... (+{len(entries) - max_entries} more)")
+    return ", ".join(formatted)
+
+
 def resolve_checkpoint_db(workspace_dir: Path, explicit_db: str | None) -> Path:
-    """Resolve SQLite checkpoint DB path via --db, LFM_CHECKPOINT_DB, or XDG state dir."""
+    """Resolve SQLite checkpoint DB path via --db, LING_CHECKPOINT_DB, or XDG state dir."""
     if explicit_db and explicit_db.strip():
         return Path(explicit_db).expanduser().resolve()
 
-    env_db = os.getenv("LFM_CHECKPOINT_DB", "").strip()
+    env_db = _env("LING_CHECKPOINT_DB", "LFM_CHECKPOINT_DB", "")
     if env_db:
         return Path(env_db).expanduser().resolve()
 
@@ -176,7 +205,7 @@ def resolve_checkpoint_db(workspace_dir: Path, explicit_db: str | None) -> Path:
     resolved_ws = workspace_dir.resolve()
     digest = hashlib.sha256(str(resolved_ws).encode("utf-8")).hexdigest()[:10]
     slug = re.sub(r"[^A-Za-z0-9._-]+", "-", resolved_ws.name or "root").strip("-") or "workspace"
-    return state_home / "lfm-agent" / "repos" / f"{slug}-{digest}" / "checkpoints.sqlite"
+    return state_home / "ling" / "repos" / f"{slug}-{digest}" / "checkpoints.sqlite"
 
 
 @contextlib.asynccontextmanager
@@ -230,6 +259,9 @@ def _make_summary_llm(
         extra_body={
             "top_k": 50,
             "repeat_penalty": 1.05,
+            "cache_prompt": True,
+            "id_slot": 0,
+            "chat_template_kwargs": {"enable_thinking": False},
             "reasoning_budget_tokens": SUMMARY_THINKING_BUDGET,
             "thinking_budget_tokens": SUMMARY_THINKING_BUDGET,
         },
@@ -244,6 +276,8 @@ def build_agent_session(
     http_async_client: httpx.AsyncClient | None = None,
     stream_usage: bool = False,
     repo_instructions: str | None = None,
+    enable_thinking: bool = True,
+    workspace_overview: str | None = None,
 ) -> tuple[Any, Any, ChatOpenAI, list[str]]:
     """Build (edit_agent, plan_agent, summary_llm, gated_names) sharing checkpointer and middleware."""
     base_url = f"{server_url.rstrip('/')}/v1"
@@ -252,6 +286,8 @@ def build_agent_session(
     shared_checkpointer = checkpointer if checkpointer is not None else InMemorySaver()
 
     system_prompt = SYSTEM_PROMPT
+    if workspace_overview:
+        system_prompt += f"\n\nTop-level workspace files: {workspace_overview}"
     if repo_instructions:
         system_prompt += f"\n\nRepository instructions (AGENTS.md):\n{repo_instructions}"
 
@@ -259,10 +295,17 @@ def build_agent_session(
         base_url=base_url,
         api_key=SecretStr("local-no-key-needed"),
         model=model_name,
-        temperature=0.1,
+        temperature=0.1 if not enable_thinking else 0.2,
         stream_usage=stream_usage,
         http_async_client=http_async_client,
-        extra_body={"top_k": 50, "repeat_penalty": 1.05},
+        extra_body={
+            "top_k": 50,
+            "repeat_penalty": 1.05,
+            "cache_prompt": True,
+            "id_slot": 0,
+            "n_keep": 32,
+            "chat_template_kwargs": {"enable_thinking": enable_thinking},
+        },
     )
     summary_llm = _make_summary_llm(
         server_url,
@@ -864,6 +907,7 @@ async def run_turn(
     while True:
         pending_interrupts = None
         streaming_assistant = False
+        streaming_thinking = False
 
         async for mode, data in agent.astream(
             stream_input,
@@ -876,8 +920,18 @@ async def run_turn(
                     node_name = metadata.get("langgraph_node", "") if isinstance(metadata, dict) else ""
                     if node_name and node_name != "model":
                         continue
+                    reasoning_token = str(msg_chunk.additional_kwargs.get("reasoning_content") or "")
+                    if reasoning_token:
+                        if not streaming_thinking:
+                            console.print("\n[dim]Thinking> ", end="")
+                            streaming_thinking = True
+                        console.print(reasoning_token, style="dim", end="", markup=False, highlight=False)
                     token = _extract_text(msg_chunk.content)
                     if token:
+                        if streaming_thinking:
+                            console.print("[/dim]", end="")
+                            print()
+                            streaming_thinking = False
                         if not streaming_assistant:
                             console.print("\n[bold green]Assistant>[/bold green] ", end="")
                             streaming_assistant = True
@@ -885,6 +939,10 @@ async def run_turn(
 
             elif mode == "updates" and isinstance(data, dict):
                 if "__interrupt__" in data:
+                    if streaming_thinking:
+                        console.print("[/dim]", end="")
+                        print()
+                        streaming_thinking = False
                     if streaming_assistant:
                         print()
                         streaming_assistant = False
@@ -896,6 +954,10 @@ async def run_turn(
                         continue
                     if "summarization" in node_name.lower():
                         if node_update.get("messages"):
+                            if streaming_thinking:
+                                console.print("[/dim]", end="")
+                                print()
+                                streaming_thinking = False
                             if streaming_assistant:
                                 print()
                                 streaming_assistant = False
@@ -905,6 +967,10 @@ async def run_turn(
                         continue
                     for msg in node_update.get("messages", []):
                         if isinstance(msg, AIMessage) and msg.tool_calls:
+                            if streaming_thinking:
+                                console.print("[/dim]", end="")
+                                print()
+                                streaming_thinking = False
                             if streaming_assistant:
                                 print()
                                 streaming_assistant = False
@@ -913,6 +979,10 @@ async def run_turn(
                                 call_line.append(f"{tc['name']}({tc['args']})")
                                 console.print(call_line)
                         elif isinstance(msg, ToolMessage):
+                            if streaming_thinking:
+                                console.print("[/dim]", end="")
+                                print()
+                                streaming_thinking = False
                             if streaming_assistant:
                                 print()
                                 streaming_assistant = False
@@ -925,6 +995,9 @@ async def run_turn(
                                 )
                             )
 
+        if streaming_thinking:
+            console.print("[/dim]", end="")
+            print()
         if streaming_assistant:
             print()
 
@@ -950,7 +1023,7 @@ async def run_turn(
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="LFM2.5 Local Coding Agent CLI")
+    parser = argparse.ArgumentParser(description="Ling Local Coding Agent CLI")
     parser.add_argument("-t", "--thread", help="Open or resume a specific thread ID.")
     parser.add_argument(
         "-c",
@@ -969,7 +1042,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--db",
         default=None,
-        help="SQLite checkpoint database path (default: $XDG_STATE_HOME/lfm-agent/repos/<slug>-<hash>/checkpoints.sqlite).",
+        help="SQLite checkpoint database path (default: $XDG_STATE_HOME/ling/repos/<slug>-<hash>/checkpoints.sqlite).",
     )
     parser.add_argument(
         "--mcp",
@@ -991,6 +1064,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--plan",
         action="store_true",
         help="Start in read-only plan mode (mutating tools excluded).",
+    )
+    parser.add_argument(
+        "--instant",
+        action="store_true",
+        help="Disable thinking/reasoning tokens for faster direct responses.",
     )
     return parser.parse_args(argv)
 
@@ -1021,6 +1099,7 @@ async def async_main(argv: list[str] | None = None) -> None:
     )
 
     repo_instructions = load_repo_instructions(workspace_dir)
+    workspace_overview = get_workspace_overview(workspace_dir)
     agents_md_label = f"loaded ({len(repo_instructions)} chars)" if repo_instructions else "none"
     collector = TimingCollector()
     transport = LlamaTimingTransport(collector)
@@ -1040,6 +1119,7 @@ async def async_main(argv: list[str] | None = None) -> None:
                 for note in mcp_warnings:
                     console.print(f"[yellow]MCP note:[/yellow] {note}")
 
+                instant_mode = bool(args.instant)
                 edit_agent, plan_agent, summary_llm, gated_names = build_agent_session(
                     SERVER_URL,
                     MODEL_NAME,
@@ -1048,6 +1128,8 @@ async def async_main(argv: list[str] | None = None) -> None:
                     http_async_client=http_client,
                     stream_usage=True,
                     repo_instructions=repo_instructions,
+                    enable_thinking=not instant_mode,
+                    workspace_overview=workspace_overview,
                 )
 
                 plan_mode = bool(args.plan)
@@ -1065,6 +1147,7 @@ async def async_main(argv: list[str] | None = None) -> None:
                 thread_status = await _describe_thread_state(active_agent, thread_id)
                 mcp_label = ", ".join(connected_mcp) if connected_mcp else "none"
                 mode_label = "plan (read-only)" if plan_mode else "edit"
+                reason_label = "instant" if instant_mode else "thinking"
 
                 console.print(
                     Panel(
@@ -1072,14 +1155,14 @@ async def async_main(argv: list[str] | None = None) -> None:
                         f"Server: {SERVER_URL.rstrip('/')}/v1\n"
                         f"Workspace: {workspace_dir} ({'git repo' if is_git_repo else 'directory'})\n"
                         f"AGENTS.md: {agents_md_label}\n"
-                        f"Mode: {mode_label}\n"
+                        f"Mode: {mode_label} | Reasoning: {reason_label}\n"
                         f"Checkpoint DB: {db_path}\n"
                         f"Thread: {thread_id} ({thread_status})\n"
                         f"Tools: {len(TOOLS)} built-in + {len(mcp_tools)} MCP ({mcp_label})\n"
                         f"Context Guard: prune @ {TOOL_PRUNE_TRIGGER_TOKENS:,} | auto-summarize @ {SUMMARY_TRIGGER_TOKENS:,}\n"
                         f"HITL Gated: {len(gated_names)} mutating tools (run /tools to inspect)\n"
-                        r"Commands: /plan, /compact \[focus], /context, /tools, /threads, /resume ID, /delete ID, /reset, /exit",
-                        title="LFM2.5 Local Coding Agent",
+                        r"Commands: /plan, /think, /compact \[focus], /context, /tools, /threads, /resume ID, /delete ID, /reset, /exit",
+                        title="Ling Local Coding Agent",
                         border_style="blue",
                     )
                 )
@@ -1103,6 +1186,23 @@ async def async_main(argv: list[str] | None = None) -> None:
                             active_agent = plan_agent if plan_mode else edit_agent
                             mode_str = "plan (read-only)" if plan_mode else "edit"
                             console.print(f"[bold magenta]Switched mode -> {mode_str}[/bold magenta]")
+                            continue
+                        if lower in {"/think", "/instant"}:
+                            instant_mode = not instant_mode if lower == "/think" else True
+                            edit_agent, plan_agent, summary_llm, gated_names = build_agent_session(
+                                SERVER_URL,
+                                MODEL_NAME,
+                                checkpointer=checkpointer,
+                                mcp_tools=mcp_tools,
+                                http_async_client=http_client,
+                                stream_usage=True,
+                                repo_instructions=repo_instructions,
+                                enable_thinking=not instant_mode,
+                                workspace_overview=workspace_overview,
+                            )
+                            active_agent = plan_agent if plan_mode else edit_agent
+                            reason_str = "instant (no thinking)" if instant_mode else "thinking"
+                            console.print(f"[bold cyan]Switched reasoning -> {reason_str}[/bold cyan]")
                             continue
                         if lower == "/context":
                             await _print_context_usage(active_agent, thread_id)
