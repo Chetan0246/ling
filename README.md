@@ -18,7 +18,7 @@ Run once (requires `sudo`):
 ./scripts/setup_fedora_gpu.sh
 ```
 
-This checks `/sys/module/ttm/parameters/pages_limit` and, if not `2883584`, adds `ttm.pages_limit=2883584` via `grubby`, installs Fedora Vulkan/build packages, and verifies `vulkaninfo --summary` detects `AMD Radeon 780M` / `RADV PHOENIX`. Also ensure `ripgrep` (`rg`) and `nodejs` (`npx` for filesystem MCP) are installed if not already present.
+This checks `/sys/module/ttm/parameters/pages_limit` and, if not `2883584`, adds `ttm.pages_limit=2883584` via `grubby`, installs Fedora Vulkan/build packages, and verifies `vulkaninfo --summary` detects `AMD Radeon 780M` / `RADV PHOENIX`. Also ensure `ripgrep` (`rg`) and `nodejs` (npm for the one-time local installation) are installed if not already present.
 
 If `ttm.pages_limit` was updated, **reboot Fedora** before starting `llama-server`, then verify:
 
@@ -42,6 +42,28 @@ Clones/updates `vendor/llama.cpp`, builds `llama-server`, `llama-bench`, and `ll
 uv venv .venv --python 3.12
 uv pip install --python .venv/bin/python -e .
 ```
+
+### Local tools and MCP servers
+
+For the Fedora x86-64 setup, run the installer from the Ling checkout after creating the virtual environment. It installs Python dependencies, a private Node 24 runtime, Biome and the locked filesystem and Playwright servers. Include `--browser` to download the Chromium headless shell. Ling starts the installed stdio servers without downloading anything at launch.
+
+```bash
+./scripts/install_local_tools.sh --browser
+.venv/bin/ling --doctor --mcp git,filesystem,playwright
+```
+
+`--doctor` checks local executables and lists tools advertised by the selected servers without starting the model. The normal CLI keeps Git and filesystem enabled. Choose `ling --mcp none` for built-ins only or `ling --adaptive --mcp git,filesystem,playwright` for interactive web testing.
+
+| Task | Local tool |
+|---|---|
+| Search text or syntax | ripgrep for regex, `structural_search` for ast-grep patterns in a single file such as `print($$$ARGS)` |
+| Check a file | `diagnostics` runs Ruff, ShellCheck or Biome against a temporary copy with standalone defaults. Project test commands still use project settings. |
+| Inspect symbols | Tree-sitter repository index and Jedi Python language server |
+| Review changes | Git MCP for status, history and diffs |
+| Inspect directories | Filesystem MCP for trees, metadata and multiple-file reads |
+| Test a web page | Opt-in Playwright MCP with a fresh headless profile, sandboxing and text snapshots |
+
+Browser calls require approval. The browser can reach the network, so review URLs and data before approving. Its temporary output directory is removed on session exit. `--mcp-full` enables the complete browser tool set alongside the extra filesystem tools. Compact mode hides browser script execution and returns text to the local model. Tool schemas are selected by task and recent browser activity. Mention a connected tool by name to request it directly.
 
 ## 4. Inference Server (`systemd` On-Demand or Direct)
 
@@ -84,12 +106,31 @@ ling -c
 ling -w /path/to/repo
 ```
 
+### Repository-aware workflow
+
+After upgrading an existing installation, rerun the local tools installer in section 3. The default profile keeps the current sampling settings and thinking enabled.
+
+```bash
+ling --adaptive --profile current
+ling --review
+ling --debug --adaptive
+ling --adaptive --auto
+```
+
+- `--adaptive` uses a task heuristic to request 0, 512, 2,048 or 4,096 reasoning tokens. Tool errors raise the next budget. `--instant` overrides adaptive reasoning. The optional `balanced` and `recommended` profiles change temperature, top-k and top-p. The latter uses 1.0, 20 and 0.95.
+- `--review` starts in plan mode with diff review guidance. `--debug` asks the model to reproduce failures before editing. The same model handles exploration, editing, debugging and review. The router selects Git and filesystem MCP tools according to task terms and recent actions.
+- `/project [query]` shows a ranked map of Python, JS, JSX, TS and TSX definitions. Tree-sitter scans files up to 512,000 bytes, skipping hidden directories, dependency directories and symlinks. SQLite tracks changes by modification time and size. The model can call `repo_map` for definitions, lexical references or outlines, `diagnostics` for syntax checks and `python_lsp` for Jedi definitions, references, hover and rename previews.
+- `/remember TEXT` saves a project note. `/remember TEXT @file PATH` ties it to a file hash. `/memory [query]` searches notes and `/forget ID` removes one. Matching notes and a bounded map accompany model requests. `/history` lists recent objectives and check outcomes. This project database is stored beside the checkpoint database and persists independently of thread deletion. It contains local source snippets, notes and prompts. Keep secrets out of it.
+- `/undo` reverses the last built-in edit in the current CLI session if the file still matches the saved result. Shell and MCP changes are outside this journal. Built-in writes check for stale approvals and reject detected syntax errors before replacing files.
+- `/checks` lists discovered Python, Node, Rust, Go and Maven checks. After built-in edits Ling offers to run these on the host. A failed check can trigger up to two additional repair turns. Each proposed change still requires approval. `LING_SHELL_TIMEOUT` defaults to 120 seconds. Check outcomes are independent of the model's own completion message.
+- `--auto` runs discovered checks inside Bubblewrap with networking isolated, a read-only workspace and writable temporary storage. Install Fedora's `bubblewrap` package to use this option. There is no automatic host fallback. Builds that need workspace writes or additional runtimes can fail in this mode. **Manually approved shell and MCP calls still run on the host.** Review those calls carefully.
+
 ### CLI Flags
 - `-w`, `--workspace DIR` — workspace root directory (default: auto-detect Git root via `git rev-parse --show-toplevel`, falling back to cwd)
 - `-t`, `--thread ID` — open or resume a specific SQLite thread ID
 - `-c`, `--continue` — resume the most recently saved thread from the workspace's SQLite database
 - `--db PATH` — override the `AsyncSqliteSaver` database path (default: `$XDG_STATE_HOME/ling/repos/<slug>-<sha256[:10]>/checkpoints.sqlite`, usually under `~/.local/state/ling/repos/`, or `LING_CHECKPOINT_DB`)
-- `--mcp SERVERS` — comma-separated MCP servers (`git,filesystem` by default; `none` to disable)
+- `--mcp SERVERS` — comma-separated MCP servers (`git,filesystem` by default, optional `playwright`, `none` to disable)
 - `--mcp-config PATH` — path to a custom `mcpServers` JSON file
 - `--mcp-full` — expose all filesystem MCP tools instead of the default compact MCP mode (compact mode omits overlapping filesystem tools to save ~1K prompt tokens and keep routing on built-in `read_file`/`edit_file`/`write_file`)
 - `--plan` — start in read-only plan mode (mutating tools excluded)
@@ -111,8 +152,8 @@ ling -w /path/to/repo
 ## 6. Safety, HITL Approval, Telemetry & 128K Context Engineering
 
 - **Poka-Yoke Tool Hardening ([agent/tools.py](agent/tools.py)):** Path cleaning (`clean_path`), outer markdown code-fence stripping, 4-tier fuzzy `edit_file` with closest-line recovery hints on misses, atomic temp-file writes preserving permissions, binary read/edit guards, lightweight syntax validation for `.py`/`.json`/`.sh`/`.js`, and a destructive shell command guard.
-- **Loop & Runaway Protection ([agent/main.py](agent/main.py)):** `LoopGuardMiddleware` blocks consecutive identical repeated tool calls (`LING_LOOP_MAX_REPEATS=2`), `ModelCallLimitMiddleware` caps per-turn model calls (`LING_RUN_CALL_LIMIT=30`), and `recursion_limit` (`LING_RECURSION_LIMIT=60`) prevents infinite loops.
-- **HITL Approval & Boundary Warnings (`HumanInTheLoopMiddleware`):** In default compact MCP mode, **11 mutating tools** require interactive approval (`edit_file`, `write_file`, `run_shell`, `filesystem_create_directory`, `filesystem_move_file`, `git_add`, `git_checkout`, `git_commit`, `git_create_branch`, `git_merge`, `git_reset`). `write_file`, `filesystem_write_file`, and `edit_file` render color-coded unified diffs against the file on disk (plus pre-approval warnings for missing files or multi-match edits) before asking to approve or reject; `run_shell` supports approve, edit, or reject. File/directory/move targets resolving outside `workspace_dir` trigger a bold red `OUTSIDE WORKSPACE` warning and red panel border.
+- **Loop & Runaway Protection ([agent/main.py](agent/main.py)):** `LoopGuardMiddleware` blocks repeated identical tool calls within a recent window, resetting on a new user request or successful built-in edit (`LING_LOOP_MAX_REPEATS=2`), `ModelCallLimitMiddleware` caps per-turn model calls (`LING_RUN_CALL_LIMIT=30`), and `recursion_limit` (`LING_RECURSION_LIMIT=60`) prevents infinite loops.
+- **HITL Approval & Boundary Warnings (`HumanInTheLoopMiddleware`):** In default compact MCP mode, mutating, unknown and custom MCP operations require interactive approval alongside built-in changes (`edit_file`, `write_file`, `run_shell`, `filesystem_create_directory`, `filesystem_move_file`, `git_add`, `git_checkout`, `git_commit`, `git_create_branch`, `git_merge`, `git_reset`). `write_file`, `filesystem_write_file`, and `edit_file` render color-coded unified diffs against the file on disk (plus pre-approval warnings for missing files or multi-match edits) before asking to approve or reject; `run_shell` supports approve, edit, or reject. File/directory/move targets resolving outside `workspace_dir` trigger a bold red `OUTSIDE WORKSPACE` warning and red panel border.
 - **Prefix-Stable Prompt & `AGENTS.md` Auto-Loading:** Static `SYSTEM_PROMPT` and `AGENTS.md` (up to `2,000` chars) sit at the top of the prompt before top-level workspace file overview so `--cache-reuse` keeps KV prefixes hot across turns.
 - **Live Per-Turn Telemetry Footer:** Every assistant turn prints wire-level `llama-server` prefill (`pp`), decode (`tg`), KV prefix reuse (`kv reuse`), and context occupancy (`ctx`) via [agent/telemetry.py](agent/telemetry.py).
 - **Anti-Context-Rot 128K Protection:** Even with `131,072` native server context, long unpruned sessions degrade attention, so protection triggers early:
@@ -127,7 +168,15 @@ Run the isolated sandbox evaluation suite:
 .venv/bin/python -m agent.benchmark --mcp-compact --output eval_results/compact_mcp_v3.json
 ```
 
-### Final v3 Benchmark Results
+### Ling 128K verification
+
+```bash
+ling-benchmark --mcp none --adaptive --tasks builtin_inspect,builtin_edit_shell_hitl,multiturn_context_compact --output eval_results/ling128-verification.json
+```
+
+A local Ling-3.0-tiny-Q4_K_M run with the current profile passed 3/3 tasks. The peak prompt was 12,629 tokens. Manual compaction reduced estimated history from 5,337 to 2,421 tokens and the final response recalled both values without tools. Average decode was 32.72 tokens/s across 12 calls. This small sample does not measure full-window recall. The benchmark rejects mutation attempts during inspection and limits edit-task approvals to the pricing fixture and prescribed test command. The generated fixture code runs locally, so use a trusted model and an isolated environment.
+
+### Historical v3 results (LFM2.5 at 32K)
 
 | Suite | Tasks Passed | Peak Server Prompt | Avg Prefill | Avg Decode | Avg KV Reuse | Compaction (`multiturn_context_compact`) |
 | :--- | :--- | ---: | ---: | ---: | ---: | :--- |

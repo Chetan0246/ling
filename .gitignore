@@ -8,3 +8,6 @@ vendor/
 .ling_agent/
 .lfm_agent/
 eval_results/
+
+/local-tools/node_modules/
+/local-tools/.browsers/

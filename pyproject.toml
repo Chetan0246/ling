@@ -13,12 +13,19 @@ dependencies = [
     "mcp-server-git",
     "httpx",
     "rich",
+    "tree-sitter>=0.25,<0.28",
+    "tree-sitter-python>=0.25",
+    "tree-sitter-javascript>=0.25",
+    "tree-sitter-typescript>=0.23",
+    "jedi-language-server>=0.47",
+    "ast-grep-py>=0.51.3,<0.52",
+    "ruff>=0.17.7",
+    "shellcheck-py>=0.11.0.1",
 ]
 
 [project.optional-dependencies]
 dev = [
     "pytest>=8.0",
-    "ruff>=0.8",
     "mypy>=1.13",
 ]
 

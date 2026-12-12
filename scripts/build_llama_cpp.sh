@@ -18,7 +18,7 @@ fi
 echo "[2/3] Configuring and building llama.cpp (Vulkan + Native + OpenSSL)..."
 cmake -S "${LLAMA_DIR}" -B "${BUILD_DIR}" -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
-  -DCMAKE_BUILD_RPATH='$ORIGIN' \
+  -DCMAKE_BUILD_RPATH="\$ORIGIN" \
   -DGGML_VULKAN=ON \
   -DGGML_NATIVE=ON \
   -DLLAMA_OPENSSL=ON

@@ -1,0 +1,10 @@
+{
+    "name": "ling-local-tools",
+    "private": true,
+    "dependencies": {
+        "@biomejs/biome": "2.6.11",
+        "@modelcontextprotocol/server-filesystem": "2.4.3",
+        "@playwright/mcp": "0.0.87",
+        "node-linux-x64": "24.24.0"
+    }
+}

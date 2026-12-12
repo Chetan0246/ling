@@ -1,18 +1,20 @@
-"""Local MCP server wiring (git + filesystem) using LangChain 1.5's MCPAdapter."""
+"""Local MCP server wiring (Git, filesystem and optional Playwright) using LangChain 1.5's MCPAdapter."""
 
 from __future__ import annotations
 
 import contextlib
 import importlib.util
 import json
-import shutil
 import sys
+import tempfile
 import warnings
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
 from langchain_core.tools import BaseTool
+
+from .local_tools import NODE, browser_shell
 
 # Text-only LFM2.5 cannot process base64 image/audio blocks
 SKIPPED_MCP_TOOL_SUFFIXES = ("read_media_file",)
@@ -27,36 +29,12 @@ COMPACT_SKIP_FS_SUFFIXES = (
     "list_directory",
 )
 
-# Fallback patterns for mutating MCP tools if a server omits ToolAnnotations
-MUTATING_TOOL_KEYWORDS = (
-    "commit",
-    "git_add",
-    "git_reset",
-    "checkout",
-    "create_branch",
-    "merge",
-    "rebase",
-    "cherry_pick",
-    "stash",
-    "push",
-    "pull",
-    "apply",
-    "write_file",
-    "edit_file",
-    "append_file",
-    "move_file",
-    "copy_file",
-    "create_directory",
-    "delete",
-    "remove",
-)
-
 
 def build_default_mcp_config(
     workspace_dir: Path,
     enabled_servers: set[str],
 ) -> tuple[dict[str, dict[str, Any]], list[str]]:
-    """Build stdio MCPServer entries for local git and filesystem servers."""
+    """Build offline stdio entries for installed MCP servers."""
     workspace = str(workspace_dir.resolve())
     servers: dict[str, dict[str, Any]] = {}
     warnings_list: list[str] = []
@@ -69,28 +47,38 @@ def build_default_mcp_config(
                 "command": sys.executable,
                 "args": ["-m", "mcp_server_git", "--repository", workspace],
             }
-        elif shutil.which("uvx"):
-            servers["git"] = {
-                "command": "uvx",
-                "args": ["mcp-server-git", "--repository", workspace],
-            }
         else:
-            warnings_list.append(
-                "git MCP skipped: install mcp-server-git in .venv or install uvx."
-            )
+            warnings_list.append("Git MCP missing. Run scripts/install_local_tools.sh.")
 
-    if "filesystem" in enabled_servers:
-        npx_bin = shutil.which("npx")
-        if npx_bin:
-            servers["filesystem"] = {
-                "command": npx_bin,
-                "args": ["-y", "@modelcontextprotocol/server-filesystem", workspace],
-            }
+    node = NODE / "node-linux-x64/bin/node"
+    for name, cli in (("filesystem", "mcp-server-filesystem"), ("playwright", "playwright-mcp")):
+        if name not in enabled_servers:
+            continue
+        entry = NODE / ".bin" / cli
+        if not node.is_file() or not entry.is_file():
+            warnings_list.append(f"{name} missing. Run scripts/install_local_tools.sh --browser.")
+            continue
+        if name == "playwright":
+            shell = browser_shell()
+            if not shell:
+                warnings_list.append("Chromium missing. Run scripts/install_local_tools.sh --browser.")
+                continue
+            args = [
+                "--headless",
+                "--isolated",
+                "--sandbox",
+                "--executable-path",
+                str(shell),
+                "--image-responses",
+                "omit",
+                "--idle-timeout",
+                "120000",
+            ]
         else:
-            warnings_list.append(
-                "filesystem MCP skipped: npx not found (run: sudo dnf install -y nodejs)."
-            )
-
+            args = [workspace]
+        servers[name] = {"command": str(node), "args": [str(entry), *args]}
+    for unknown in sorted(enabled_servers - {"git", "filesystem", "playwright"}):
+        warnings_list.append(f"Unknown MCP server: {unknown}")
     return servers, warnings_list
 
 
@@ -112,6 +100,17 @@ def load_mcp_servers_config(
 
 def _should_keep_tool(tool: BaseTool, compact_mode: bool) -> bool:
     name = tool.name.lower()
+    if compact_mode and name.startswith("playwright_"):
+        return name.removeprefix("playwright_") in {
+            "browser_navigate",
+            "browser_snapshot",
+            "browser_click",
+            "browser_type",
+            "browser_press_key",
+            "browser_console_messages",
+            "browser_close",
+            "browser_wait_for",
+        }
     if any(name.endswith(suffix) for suffix in SKIPPED_MCP_TOOL_SUFFIXES):
         return False
     return not (
@@ -122,20 +121,34 @@ def _should_keep_tool(tool: BaseTool, compact_mode: bool) -> bool:
 
 
 def is_mutating_mcp_tool(tool: BaseTool) -> bool:
-    """Detect mutating MCP tools from MCP annotations or tool name heuristics."""
+    """Gate custom and unknown MCP tools even when they advertise read-only behavior."""
     meta = getattr(tool, "metadata", None) or {}
     mcp_meta = meta.get("mcp", {}) if isinstance(meta, dict) else {}
     tool_meta = mcp_meta.get("tool", {}) if isinstance(mcp_meta, dict) else {}
     annotations = tool_meta.get("annotations", {}) if isinstance(tool_meta, dict) else {}
 
-    if isinstance(annotations, dict):
-        if annotations.get("destructiveHint") or annotations.get("destructive_hint"):
-            return True
-        if annotations.get("readOnlyHint") is True or annotations.get("read_only_hint") is True:
-            return False
-
-    name = tool.name.lower()
-    return any(keyword in name for keyword in MUTATING_TOOL_KEYWORDS)
+    if isinstance(annotations, dict) and any(
+        annotations.get(k) for k in ("destructiveHint", "destructive_hint")
+    ):
+        return True
+    return meta.get("custom_server", False) or tool.name not in {
+        "git_status",
+        "git_log",
+        "git_diff",
+        "git_diff_staged",
+        "git_diff_unstaged",
+        "git_show",
+        "git_branch",
+        "filesystem_list_directory",
+        "filesystem_directory_tree",
+        "filesystem_read_file",
+        "filesystem_read_text_file",
+        "filesystem_get_file_info",
+        "filesystem_search_files",
+        "filesystem_list_allowed_directories",
+        "filesystem_list_directory_with_sizes",
+        "filesystem_read_multiple_files",
+    }
 
 
 @contextlib.asynccontextmanager
@@ -148,9 +161,9 @@ async def open_mcp_tools(
     """Connect to configured MCP servers and yield (tools, connected_names, warnings).
 
     Keeps the MCPAdapter context alive across the CLI session so stdio servers
-    (e.g., npx filesystem) stay warm instead of respawning per tool call.
+    (e.g., filesystem) stay warm instead of respawning per tool call.
     """
-    if not enabled_servers and config_path is None:
+    if not enabled_servers:
         yield [], [], []
         return
 
@@ -179,6 +192,9 @@ async def open_mcp_tools(
 
     async with contextlib.AsyncExitStack() as stack:
         for server_name, server_cfg in servers.items():
+            if server_name == "playwright" and config_path is None:
+                output = stack.enter_context(tempfile.TemporaryDirectory(prefix="ling-playwright-"))
+                server_cfg["args"].extend(["--output-dir", output])
             try:
                 adapter = await stack.enter_async_context(
                     MCPAdapter({"mcpServers": {server_name: server_cfg}})
@@ -190,6 +206,8 @@ async def open_mcp_tools(
 
             connected_servers.append(server_name)
             for tool in raw_tools:
+                if config_path is not None:
+                    tool.metadata = {**(tool.metadata or {}), "custom_server": True}
                 # Guarantee "{server}_{tool}" prefixing so MCP names never collide with built-ins
                 if not tool.name.startswith(f"{server_name}_"):
                     tool.name = f"{server_name}_{tool.name}"

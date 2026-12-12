@@ -11,11 +11,36 @@ import shutil
 import subprocess
 import tempfile
 import textwrap
+import threading
+from contextvars import ContextVar
 from pathlib import Path
 
 from langchain_core.tools import tool
 
-IGNORED_DIRS = frozenset({".git", ".venv", "vendor", "__pycache__", ".ling_agent", ".lfm_agent"})
+IGNORED_DIRS = frozenset(
+    {
+        ".git",
+        ".browsers",
+        ".mypy_cache",
+        ".pytest_cache",
+        ".ruff_cache",
+        "node_modules",
+        "dist",
+        "build",
+        "target",
+        ".aws",
+        ".ssh",
+        ".gnupg",
+        ".kube",
+        ".codex",
+        ".agents",
+        ".venv",
+        "vendor",
+        "__pycache__",
+        ".ling_agent",
+        ".lfm_agent",
+    }
+)
 IGNORED_DIR_SUFFIXES = (".egg-info",)
 MAX_LIST_ENTRIES = 200
 MAX_READ_CHARS = 12_000
@@ -25,7 +50,7 @@ MAX_SEARCH_CHARS = 8_000
 MAX_SEARCH_FILE_BYTES = 2_000_000
 SEARCH_TIMEOUT_SECONDS = 15
 MAX_SHELL_CHARS = 4_000
-SHELL_TIMEOUT_SECONDS = 20
+SHELL_TIMEOUT_SECONDS = int(os.getenv("LING_SHELL_TIMEOUT", "120"))
 
 _CODE_FENCE_EXTENSIONS = frozenset(
     {
@@ -98,6 +123,53 @@ def _normalize_smart_quotes(text: str) -> str:
     )
 
 
+# A mutable journal is shared by tool workers within one CLI session only.
+journal: ContextVar[dict | None] = ContextVar("journal", default=None)
+_lock = threading.Lock()
+
+
+def snapshot(target):
+    return target.read_bytes() if target.exists() else None
+
+
+def commit(target, content, original):
+    with _lock:
+        state = journal.get()
+        if state is not None and state["approved"].pop(target, None) != (original, content):
+            raise OSError("Approval missing or file changed since preview. Read again.")
+        if snapshot(target) != original:
+            raise OSError("File changed during editing. Read again.")
+        if original is not None and b"\x00" in original:
+            raise OSError("Binary target")
+        if target.suffix.lower() in {".py", ".json", ".bash", ".sh", ".js", ".mjs"}:
+            with tempfile.TemporaryDirectory() as tmp:
+                candidate = Path(tmp) / target.name
+                candidate.write_text(content, encoding="utf8")
+                problem = _validate_syntax(candidate)
+                if problem:
+                    raise OSError(problem.replace("Warning:", "Change rejected:"))
+        if snapshot(target) != original:
+            raise OSError("Concurrent change detected")
+        _atomic_write_text(target, content)
+        if state is not None:
+            state["undo"].append((target, original, content.encode()))
+            state["changed"].add(target)
+
+
+def undo_last(state):
+    if not state["undo"]:
+        return "No edits to undo"
+    target, before, after = state["undo"][-1]
+    if target.resolve() != target or snapshot(target) != after:
+        return "Refused undo because the file changed"
+    if before is None:
+        target.unlink()
+    else:
+        _atomic_write_text(target, before.decode())
+    state["undo"].pop()
+    return f"Restored {target}"
+
+
 def _atomic_write_text(target: Path, content: str) -> None:
     """Atomically write UTF-8 text via temp file + rename, preserving mode if existing."""
     orig_mode = target.stat().st_mode if target.exists() else None
@@ -158,6 +230,12 @@ def _validate_syntax(target: Path) -> str | None:
                 return None
     elif suffix in {".js", ".mjs"}:
         node_bin = shutil.which("node")
+        if not node_bin:
+            private_node = (
+                Path(__file__).resolve().parents[1] / "local-tools/node_modules/node-linux-x64/bin/node"
+            )
+            if private_node.is_file():
+                node_bin = str(private_node)
         if node_bin:
             try:
                 proc = subprocess.run(
@@ -204,8 +282,7 @@ def _match_indent(
     orig_indent = first_line[: len(first_line) - len(first_line.lstrip())]
     dedented_repl = textwrap.dedent(replacement_text)
     adjusted_repl = [
-        (orig_indent + line if line.strip() else line)
-        for line in dedented_repl.splitlines(keepends=True)
+        (orig_indent + line if line.strip() else line) for line in dedented_repl.splitlines(keepends=True)
     ]
     if (
         adjusted_repl
@@ -222,7 +299,9 @@ def _fuzzy_replace(content: str, old_text: str, new_text: str) -> tuple[str, boo
     if not old_text:
         return content, False, "old_text must not be empty."
 
-    if (new_text.strip().startswith("```") or new_text.strip().startswith("`")) and not old_text.strip().startswith("`"):
+    if (
+        new_text.strip().startswith("```") or new_text.strip().startswith("`")
+    ) and not old_text.strip().startswith("`"):
         new_text = _strip_code_fences(new_text)
 
     if old_text == new_text:
@@ -284,7 +363,7 @@ def _closest_lines_hint(content: str, old_text: str, max_hints: int = 3) -> str:
 
 def _is_ignored_dir(name: str) -> bool:
     """Return True if a directory name should be excluded from repo scans."""
-    return name in IGNORED_DIRS or name.endswith(IGNORED_DIR_SUFFIXES)
+    return name in IGNORED_DIRS or name.startswith(".env") or name.endswith(IGNORED_DIR_SUFFIXES)
 
 
 def _format_search_results(matches: list[str], truncated: bool) -> str:
@@ -320,12 +399,15 @@ def _rg_search(
     ]
     if not case_sensitive:
         cmd.append("-i")
-    for ignored in sorted(IGNORED_DIRS):
-        cmd.extend(["--glob", f"!{ignored}/**"])
-    for suffix in IGNORED_DIR_SUFFIXES:
-        cmd.extend(["--glob", f"!**/*{suffix}/**"])
+    # Ripgrep gives later globs precedence, so keep exclusions last.
     if glob.strip():
         cmd.extend(["--glob", glob.strip()])
+    cmd.extend(["--no-config", f"--max-filesize={MAX_SEARCH_FILE_BYTES}", "--glob", "!**/.env*/**"])
+    for ignored in sorted(IGNORED_DIRS):
+        cmd.extend(["--glob", f"!**/{ignored}/**"])
+    for suffix in IGNORED_DIR_SUFFIXES:
+        cmd.extend(["--glob", f"!**/*{suffix}/**"])
+    cmd.extend(["--glob", "!*.pem", "--glob", "!*.key", "--glob", "!.env*"])
     cmd.extend(["--", pattern, "."])
 
     try:
@@ -335,6 +417,7 @@ def _rg_search(
             check=False,
             capture_output=True,
             text=True,
+            errors="replace",
             timeout=SEARCH_TIMEOUT_SECONDS,
         )
     except subprocess.TimeoutExpired:
@@ -375,12 +458,18 @@ def _python_search(
             rel_path = file_path.relative_to(root).as_posix()
 
             if glob_filter and not (
-                fnmatch.fnmatch(filename, glob_filter)
-                or fnmatch.fnmatch(rel_path, glob_filter)
+                fnmatch.fnmatch(filename, glob_filter) or fnmatch.fnmatch(rel_path, glob_filter)
             ):
                 continue
 
             try:
+                if (
+                    not file_path.is_file()
+                    or file_path.is_symlink()
+                    or filename.startswith(".env")
+                    or filename.endswith((".pem", ".key"))
+                ):
+                    continue
                 if file_path.stat().st_size > MAX_SEARCH_FILE_BYTES:
                     continue
                 with file_path.open("rb") as fh:
@@ -481,10 +570,7 @@ def read_file(path: str, start_line: int = 1, end_line: int = 200) -> str:
         lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError as exc:
         return f"Error reading {path}: {exc}"
-    selected = [
-        f"{idx}: {line}"
-        for idx, line in enumerate(lines[start - 1 : end], start=start)
-    ]
+    selected = [f"{idx}: {line}" for idx, line in enumerate(lines[start - 1 : end], start=start)]
     output = "\n".join(selected) if selected else "(no lines in requested range)"
     if len(output) > MAX_READ_CHARS:
         return output[:MAX_READ_CHARS] + "\n... (truncated)"
@@ -499,13 +585,15 @@ def write_file(path: str, content: str) -> str:
         return f"Error: {path} is a directory, not a file."
     cleaned = _strip_code_fences(content) if target.suffix.lower() in _CODE_FENCE_EXTENSIONS else content
     try:
-        _atomic_write_text(target, cleaned)
-    except OSError as exc:
+        original = snapshot(target)
+        if original is not None:
+            original.decode("utf8")
+        commit(target, cleaned, original)
+    except (OSError, UnicodeError) as exc:
         return f"Error writing {path}: {exc}"
     line_count = len(cleaned.splitlines())
     msg = f"Wrote {len(cleaned)} chars ({line_count} lines) to {path}"
-    syntax_warning = _validate_syntax(target)
-    return f"{msg}{syntax_warning}" if syntax_warning else msg
+    return msg
 
 
 @tool
@@ -524,7 +612,8 @@ def edit_file(path: str, old_text: str, new_text: str) -> str:
         with target.open("rb") as fh:
             if b"\x00" in fh.read(1024):
                 return f"Error: {path} appears to be a binary file."
-        original = target.read_text(encoding="utf-8")
+        raw = target.read_bytes()
+        original = raw.decode("utf-8")
     except (UnicodeDecodeError, OSError) as exc:
         return f"Error reading {path}: {exc}"
 
@@ -534,17 +623,16 @@ def edit_file(path: str, old_text: str, new_text: str) -> str:
         return f"Error: {method} in {path}{hint}"
 
     try:
-        _atomic_write_text(target, updated)
-    except OSError as exc:
+        commit(target, updated, raw)
+    except (OSError, UnicodeError) as exc:
         return f"Error writing {path}: {exc}"
     msg = f"Updated {path} (1 replacement, matched via {method})."
-    syntax_warning = _validate_syntax(target)
-    return f"{msg}{syntax_warning}" if syntax_warning else msg
+    return msg
 
 
 @tool
 def run_shell(command: str) -> str:
-    """Run tests, linters, builds, or CLI commands (20s timeout); never use run_shell to create or edit files — use edit_file or write_file instead."""
+    """Run tests, linters, builds, or CLI commands (configurable timeout); never use run_shell to create or edit files — use edit_file or write_file instead."""
     if os.getenv("LING_ALLOW_UNSAFE_SHELL") != "1" and os.getenv("LFM_ALLOW_UNSAFE_SHELL") != "1":
         for pattern in _DANGEROUS_SHELL_PATTERNS:
             if pattern.search(command):
@@ -557,14 +645,18 @@ def run_shell(command: str) -> str:
             check=False,
             capture_output=True,
             text=True,
+            errors="replace",
             timeout=SHELL_TIMEOUT_SECONDS,
         )
     except subprocess.TimeoutExpired:
         return f"Error: Command timed out after {SHELL_TIMEOUT_SECONDS}s."
 
+    except (OSError, ValueError) as exc:
+        return f"Error: {exc}"
+
     combined = (proc.stdout + proc.stderr).strip() or "(no output)"
     if len(combined) > MAX_SHELL_CHARS:
-        combined = combined[:MAX_SHELL_CHARS] + "\n... (truncated)"
+        combined = combined[:1000] + "\n... (truncated)\n" + combined[-3000:]
     return f"exit_code={proc.returncode}\n{combined}"
 
 

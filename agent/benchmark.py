@@ -1,4 +1,4 @@
-"""Automated evaluation and performance benchmark suite for lfm-coding-agent."""
+"""Automated evaluation and performance benchmark suite for Ling."""
 
 from __future__ import annotations
 
@@ -16,23 +16,26 @@ from pathlib import Path
 from typing import Any
 
 import httpx
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.messages.utils import count_tokens_approximately
+from langchain_core.tools import tool
 from langgraph.types import Command
 from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 
+from agent.controller import PROFILES, project_tools, verify
 from agent.main import (
     CONTEXT_WINDOW_TOKENS,
     MODEL_NAME,
     SERVER_URL,
-    build_agent,
+    build_agent_session,
     check_server_health,
     compact_thread,
     open_async_sqlite_checkpointer,
 )
 from agent.mcp_client import open_mcp_tools
+from agent.project import Project
 from agent.telemetry import (
     CallTiming,
     TimingCollector,
@@ -46,6 +49,25 @@ console = Console()
 SANDBOX_COMMIT_MSG = "Initial sandbox commit"
 CODENAME_SECRET = "PHOENIX-780M"
 ERROR_CODE_SECRET = "ERR-429-GTT"
+
+
+TASKS = {
+    "builtin_inspect",
+    "builtin_edit_shell_hitl",
+    "mcp_git_inspect",
+    "mcp_filesystem_inspect",
+    "multiturn_context_compact",
+}
+TEST_COMMAND = "python3 -m unittest discover -s tests"
+
+
+@tool("run_shell")
+def fixture_tests(command: str) -> str:
+    """Run python3 -m unittest discover -s tests in the isolated fixture."""
+    if command != TEST_COMMAND:
+        return "Error: only the fixture test command is allowed"
+    result = verify(TEST_COMMAND, isolated=True)
+    return f"exit_code={result['exit']}\n{result['output']}"
 
 
 @dataclass
@@ -64,6 +86,7 @@ class TurnSnapshot:
     avg_prefill_tps: float
     avg_decode_tps: float
     wall_s: float
+    tests_ran_after_edit: bool = False
 
 
 @dataclass
@@ -163,16 +186,12 @@ def _create_sandbox_repo(sandbox: Path) -> None:
     )
 
     # Synthetic server log with one specific error code buried in the middle
-    log_lines = [
-        f"2026-12-04T10:00:{i:02d}Z INFO slot=0 kv_reuse=0.91 pp=462.1 tg=23.1"
-        for i in range(60)
-    ]
+    log_lines = [f"2026-12-04T10:00:{i:02d}Z INFO slot=0 kv_reuse=0.91 pp=462.1 tg=23.1" for i in range(60)]
     log_lines.append(
-        f"2026-12-04T10:01:05Z ERROR code={ERROR_CODE_SECRET} msg=\"GTT allocation approached 11264 MiB ceiling\""
+        f'2026-12-04T10:01:05Z ERROR code={ERROR_CODE_SECRET} msg="GTT allocation approached 11264 MiB ceiling"'
     )
     log_lines.extend(
-        f"2026-12-04T10:02:{i:02d}Z INFO slot=0 kv_reuse=0.94 pp=471.4 tg=22.9"
-        for i in range(60)
+        f"2026-12-04T10:02:{i:02d}Z INFO slot=0 kv_reuse=0.94 pp=471.4 tg=22.9" for i in range(60)
     )
     (sandbox / "logs" / "bench_run.log").write_text("\n".join(log_lines) + "\n", encoding="utf-8")
 
@@ -196,7 +215,7 @@ async def _run_benchmark_turn(
     auto_approve: bool = True,
 ) -> tuple[str, TurnSnapshot, list[CallTiming]]:
     """Run one user turn, auto-approving sandbox HITL interrupts and recording all metrics."""
-    config = {"configurable": {"thread_id": thread_id}}
+    config = {"configurable": {"thread_id": thread_id}, "recursion_limit": 60}
     stream_input: Any = {"messages": [{"role": "user", "content": prompt}]}
     call_start = collector.mark()
     t0 = time.perf_counter()
@@ -238,7 +257,16 @@ async def _run_benchmark_turn(
             actions = payload.get("action_requests", []) if isinstance(payload, dict) else []
             for action in actions:
                 hitl_gated.append(str(action.get("name", "unknown")))
-                if auto_approve:
+                tool_name = action.get("name")
+                params = action.get("args", {})
+                permitted = label == "builtin_edit_shell_hitl" and (
+                    (
+                        tool_name == "edit_file"
+                        and params.get("path") in {"src/pricing.py", "./src/pricing.py"}
+                    )
+                    or (tool_name == "run_shell" and params.get("command") == TEST_COMMAND)
+                )
+                if auto_approve and permitted:
                     decisions.append({"type": "approve"})
                 else:
                     decisions.append({"type": "reject", "message": "Rejected by benchmark."})
@@ -253,7 +281,17 @@ async def _run_benchmark_turn(
     approx_ctx = count_tokens_approximately(messages) if messages else 0
     ctx_pct = round(min(100.0, approx_ctx / CONTEXT_WINDOW_TOKENS * 100.0), 1)
 
+    edited = False
+    verified = False
+    for message in messages:
+        if isinstance(message, ToolMessage):
+            if message.name == "edit_file" and str(message.content).startswith("Updated "):
+                edited = True
+                verified = False
+            elif edited and message.name == "run_shell" and str(message.content).startswith("exit_code=0\n"):
+                verified = True
     turn_snap = TurnSnapshot(
+        tests_ran_after_edit=verified,
         label=label,
         messages_after=len(messages),
         approx_ctx_tokens=approx_ctx,
@@ -271,24 +309,16 @@ async def _run_benchmark_turn(
 
 
 async def run_suite(args: argparse.Namespace) -> int:
+    requested_tasks = {t.strip() for t in args.tasks.split(",") if t.strip()} if args.tasks else TASKS
+    if not requested_tasks or requested_tasks - TASKS:
+        console.print(f"Choose valid tasks from {sorted(TASKS)}", markup=False)
+        return 2
     if not check_server_health(SERVER_URL):
         console.print(
             f"[bold red]llama-server is not reachable at {SERVER_URL}/health.[/bold red]\n"
             "Start it first: ./scripts/start_server.sh"
         )
         return 1
-
-    requested_tasks = (
-        {t.strip() for t in args.tasks.split(",") if t.strip()}
-        if args.tasks
-        else {
-            "builtin_inspect",
-            "builtin_edit_shell_hitl",
-            "mcp_git_inspect",
-            "mcp_filesystem_inspect",
-            "multiturn_context_compact",
-        }
-    )
 
     enabled_mcp = (
         set()
@@ -301,8 +331,8 @@ async def run_suite(args: argparse.Namespace) -> int:
     results: list[TaskResult] = []
 
     with tempfile.TemporaryDirectory(prefix="ling_eval_") as tmp_dir:
-        sandbox = Path(tmp_dir).resolve()
-        db_path = sandbox / ".eval_checkpoints.sqlite"
+        sandbox = Path(tmp_dir).resolve() / "workspace"
+        db_path = sandbox.parent / ".eval_checkpoints.sqlite"
         _create_sandbox_repo(sandbox)
 
         transport = _LlamaTimingTransport(collector)
@@ -321,11 +351,17 @@ async def run_suite(args: argparse.Namespace) -> int:
                 for note in mcp_warnings:
                     console.print(f"[yellow]MCP note:[/yellow] {note}")
 
-                agent, summary_llm, _gated = build_agent(
+                project = Project(sandbox, sandbox.parent)
+                project.refresh()
+                agent, _, summary_llm, _gated = build_agent_session(
                     SERVER_URL,
                     MODEL_NAME,
                     checkpointer=checkpointer,
                     mcp_tools=mcp_tools,
+                    shell_tool=fixture_tests,
+                    project=project,
+                    adaptive=args.adaptive,
+                    profile=args.profile,
                     http_async_client=http_client,
                     stream_usage=True,
                 )
@@ -335,7 +371,7 @@ async def run_suite(args: argparse.Namespace) -> int:
                         f"Model: {MODEL_NAME}\n"
                         f"Server: {SERVER_URL}\n"
                         f"Sandbox: {sandbox}\n"
-                        f"Tools: {len(TOOLS)} built-in + {len(mcp_tools)} MCP ({', '.join(connected_mcp) or 'none'})",
+                        f"Tools: {len(TOOLS) + len(project_tools(project))} built-in + {len(mcp_tools)} MCP ({', '.join(connected_mcp) or 'none'})",
                         title="Ling Coding Agent Benchmark Suite",
                         border_style="blue",
                     )
@@ -359,6 +395,10 @@ async def run_suite(args: argparse.Namespace) -> int:
                             t in {"search_files", "list_files"} for t in snap.tools_called
                         ),
                         "used_read_file": "read_file" in snap.tools_called,
+                        "no_mutation_attempt": not snap.hitl_gated,
+                        "unchanged": not await asyncio.to_thread(
+                            subprocess.check_output, ["git", "diff", "HEAD"]
+                        ),
                         "identified_function": "apply_discount" in reply,
                     }
                     passed = all(checks.values())
@@ -401,18 +441,12 @@ async def run_suite(args: argparse.Namespace) -> int:
                             "using run_shell to verify the tests pass."
                         ),
                     )
-                    verify_proc = await asyncio.to_thread(
-                        subprocess.run,
-                        [sys.executable, "-m", "unittest", "discover", "-s", "tests"],
-                        cwd=sandbox,
-                        check=False,
-                        capture_output=True,
-                        text=True,
-                    )
+                    independent = await asyncio.to_thread(verify, TEST_COMMAND, isolated=True)
                     checks = {
+                        "successful_test_after_edit": snap.tests_ran_after_edit,
                         "hitl_gated_edit_file": "edit_file" in snap.hitl_gated,
                         "hitl_gated_run_shell": "run_shell" in snap.hitl_gated,
-                        "unit_tests_pass_on_disk": verify_proc.returncode == 0,
+                        "unit_tests_pass_on_disk": independent["exit"] == 0,
                     }
                     passed = all(checks.values())
                     results.append(
@@ -432,6 +466,12 @@ async def run_suite(args: argparse.Namespace) -> int:
                             raw_calls=calls,
                         )
                     )
+
+                    # Restore only the fixture that the benchmark was allowed to edit.
+                    await asyncio.to_thread(
+                        subprocess.run, ["git", "restore", "src/pricing.py"], cwd=sandbox, check=True
+                    )
+                    project.refresh()
 
                 # 3. MCP Git tool calling
                 if "mcp_git_inspect" in requested_tasks:
@@ -457,6 +497,7 @@ async def run_suite(args: argparse.Namespace) -> int:
                         )
                         used_git_mcp = any(t.startswith("git_") for t in snap.tools_called)
                         checks = {
+                            "no_mutation_attempt": not snap.hitl_gated,
                             "called_git_mcp": used_git_mcp,
                             "avoided_run_shell": "run_shell" not in snap.tools_called,
                             "reported_commit_msg": SANDBOX_COMMIT_MSG.lower() in reply.lower(),
@@ -505,6 +546,7 @@ async def run_suite(args: argparse.Namespace) -> int:
                         )
                         used_fs_mcp = any(t.startswith("filesystem_") for t in snap.tools_called)
                         checks = {
+                            "no_mutation_attempt": not snap.hitl_gated,
                             "called_filesystem_mcp": used_fs_mcp,
                             "found_pricing_py": "pricing.py" in reply,
                             "found_test_pricing_py": "test_pricing.py" in reply,
@@ -613,9 +655,11 @@ async def run_suite(args: argparse.Namespace) -> int:
 
                     avg_pp, avg_tg, avg_cache, _ = _aggregate_calls(mt_calls)
                     checks = {
+                        "no_mutation_attempt": not any(t.hitl_gated for t in mt_turns),
                         "turn1_found_codename": CODENAME_SECRET in r1,
                         "turn2_found_error_code": ERROR_CODE_SECRET in r2,
                         "compaction_reduced_tokens": ctx_after_compact < ctx_before_compact,
+                        "turn3_no_tools": not s3.tools_called,
                         "turn3_recalled_codename": CODENAME_SECRET in r3,
                         "turn3_recalled_error_code": ERROR_CODE_SECRET in r3,
                     }
@@ -645,6 +689,8 @@ async def run_suite(args: argparse.Namespace) -> int:
         payload = {
             "timestamp_utc": datetime.now(UTC).isoformat(),
             "model": MODEL_NAME,
+            "profile": args.profile,
+            "adaptive": args.adaptive,
             "server_url": SERVER_URL,
             "context_window": CONTEXT_WINDOW_TOKENS,
             "summary": _overall_summary(results, collector.calls),
@@ -653,8 +699,9 @@ async def run_suite(args: argparse.Namespace) -> int:
         report_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
         console.print(f"[dim]Saved JSON benchmark report to {report_path}[/dim]")
 
-    failed = [r for r in results if r.status == "FAIL"]
-    return 1 if failed else 0
+    if not any(r.status == "PASS" for r in results):
+        return 1
+    return int(any(r.status == "FAIL" or (args.tasks and r.status == "SKIP") for r in results))
 
 
 def _overall_summary(results: list[TaskResult], all_calls: list[CallTiming]) -> dict[str, Any]:
@@ -769,6 +816,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default="eval_results/latest.json",
         help="Path to write JSON benchmark metrics (default: eval_results/latest.json).",
     )
+    parser.add_argument("--adaptive", action="store_true")
+    parser.add_argument("--profile", choices=PROFILES, default="current")
     return parser.parse_args(argv)
 
 
