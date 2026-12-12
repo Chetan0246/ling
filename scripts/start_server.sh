@@ -3,7 +3,9 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
-SERVER_BIN="${ROOT_DIR}/vendor/llama.cpp/build/bin/llama-server"
+BIN_DIR="${ROOT_DIR}/vendor/llama.cpp/build/bin"
+SERVER_BIN="${BIN_DIR}/llama-server"
+export LD_LIBRARY_PATH="${BIN_DIR}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
 LOCAL_GGUF="${LING_GGUF_PATH:-${LFM_GGUF_PATH:-${LFM_MODEL_PATH:-$HOME/models/Ling-3.0-tiny-Q4_K_M.gguf}}}"
 FALLBACK_GGUF="$HOME/Downloads/LFM2.5-24B-A2B-QAD-Q2_K_L.gguf"
 MODEL_ALIAS="${LING_MODEL_NAME:-${LFM_MODEL_NAME:-Ling-3.0-tiny-Q4_K_M}}"
