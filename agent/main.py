@@ -30,6 +30,7 @@ from langchain.agents.middleware import (
     SummarizationMiddleware,
     ToolCallRequest,
 )
+from langchain_core.exceptions import ModelError
 from langchain_core.messages import (
     AIMessage,
     AIMessageChunk,
@@ -43,6 +44,7 @@ from langchain_core.tools import BaseTool
 from langchain_openai import ChatOpenAI
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+from langgraph.errors import GraphRecursionError
 from langgraph.graph.message import REMOVE_ALL_MESSAGES
 from langgraph.types import Command
 from pydantic import SecretStr
@@ -805,7 +807,7 @@ async def _prompt_for_decisions(
             )
 
             state = journal.get()
-            pending_edit=None
+            pending_edit = None
             if tool_name in {"write_file", "filesystem_write_file", "edit_file"} and state is not None:
                 try:
                     target = _resolve_path(str(args.get("path", "")))
@@ -826,24 +828,28 @@ async def _prompt_for_decisions(
                     try:
                         before = snapshot(target)
                         source = before.decode("utf8") if before is not None else ""
-                        if tool_name=="edit_file":
-                            proposed,_,_=_fuzzy_replace(source,str(args.get("old_text","")),str(args.get("new_text","")))
+                        if tool_name == "edit_file":
+                            proposed, _, _ = _fuzzy_replace(
+                                source, str(args.get("old_text", "")), str(args.get("new_text", ""))
+                            )
                         else:
-                            proposed=str(args.get("content",""))
+                            proposed = str(args.get("content", ""))
                             if target.suffix.lower() in _CODE_FENCE_EXTENSIONS:
-                                proposed=_strip_code_fences(proposed)
-                        pending_edit=(target,before,proposed)
-                    except (OSError,UnicodeError) as exc:
+                                proposed = _strip_code_fences(proposed)
+                        pending_edit = (target, before, proposed)
+                    except (OSError, UnicodeError) as exc:
                         decisions.append({"type": "reject", "message": str(exc)})
                         continue
             if tool_name in {"write_file", "filesystem_write_file", "edit_file"}:
                 try:
-                    panel=_build_file_approval_panel(tool_name, args, workspace_dir=workspace_dir)
-                    if pending_edit and snapshot(pending_edit[0])!=pending_edit[1]:
-                        decisions.append({"type":"reject","message":"File changed during preview. Read it again."})
+                    panel = _build_file_approval_panel(tool_name, args, workspace_dir=workspace_dir)
+                    if pending_edit and snapshot(pending_edit[0]) != pending_edit[1]:
+                        decisions.append(
+                            {"type": "reject", "message": "File changed during preview. Read it again."}
+                        )
                         continue
-                except (OSError,ValueError,RuntimeError) as exc:
-                    decisions.append({"type":"reject","message":str(exc)})
+                except (OSError, ValueError, RuntimeError) as exc:
+                    decisions.append({"type": "reject", "message": str(exc)})
                     continue
                 console.print(panel)
             else:
@@ -884,8 +890,8 @@ async def _prompt_for_decisions(
 
             if choice in {"a", "approve", "y", "yes"} and "approve" in allowed:
                 if pending_edit is not None and state is not None:
-                    approved_path,original,content=pending_edit
-                    state["approved"][approved_path]=(original,content)
+                    approved_path, original, content = pending_edit
+                    state["approved"][approved_path] = (original, content)
                 decisions.append({"type": "approve"})
             elif choice in {"e", "edit"} and "edit" in allowed and tool_name == "run_shell":
                 new_cmd = (await _ainput("[bold cyan]Edited command: [/bold cyan]")).strip()
@@ -1526,7 +1532,14 @@ async def async_main(argv: list[str] | None = None) -> None:
                         continue
                     if lower == "/compact" or lower.startswith("/compact "):
                         focus = user_input[len("/compact") :].strip()
-                        await compact_thread(active_agent, summary_llm, thread_id, focus=focus)
+                        try:
+                            await compact_thread(active_agent, summary_llm, thread_id, focus=focus)
+                        except (ModelError, httpx.TransportError) as exc:
+                            console.print(
+                                f"Compaction interrupted ({type(exc).__name__}). Check llama-server and retry.",
+                                style="red",
+                                markup=False,
+                            )
                         continue
                     if lower == "/reset":
                         thread_id = uuid.uuid4().hex[:8]
@@ -1566,9 +1579,26 @@ async def async_main(argv: list[str] | None = None) -> None:
                     for attempt in range(3):
                         previous = len(state["undo"])
                         state["approved"].clear()
-                        await run_turn(
-                            active_agent, user_input, config, collector=collector, workspace_dir=workspace_dir
-                        )
+                        try:
+                            await run_turn(
+                                active_agent,
+                                user_input,
+                                config,
+                                collector=collector,
+                                workspace_dir=workspace_dir,
+                            )
+                        except (ModelError, httpx.TransportError, GraphRecursionError) as exc:
+                            state["approved"].clear()
+                            status = f"Interrupted ({type(exc).__name__}), unverified"
+                            detail = (
+                                "The step limit was reached."
+                                if isinstance(exc, GraphRecursionError)
+                                else f"Check llama-server at {SERVER_URL}."
+                            )
+                            console.print(
+                                f"{status}. {detail} Review /diff before retrying.", style="red", markup=False
+                            )
+                            break
                         if len(state["undo"]) == previous:
                             break
                         await asyncio.to_thread(project.refresh)

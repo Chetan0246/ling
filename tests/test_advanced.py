@@ -129,6 +129,38 @@ def test_adaptive(project):
     assert router.route(req_none)["model_settings"]["extra_body"]["reasoning_budget_tokens"] == 4096
 
 
+def test_router_kv_prefix_stable(project):
+    (project.root / "a.py").write_text("def f():\n    return 1\n")
+    project.refresh()
+    project.remember("Use atomic edits for inspect rule", "a.py")
+    router = Router(project, True)
+    human = HumanMessage(content="inspect project rule", id="h1")
+    msgs = [human]
+
+    def _req(cur_msgs):
+        return SimpleNamespace(
+            messages=cur_msgs,
+            tools=[],
+            model_settings={},
+            model=SimpleNamespace(extra_body={}),
+            system_message=SystemMessage(content="stable-system"),
+            override=lambda **kw: kw,
+        )
+
+    step1 = router.route(_req(msgs))
+    assert "system_message" not in step1
+    step1_human = step1["messages"][0].content
+    assert "Use atomic edits" in step1_human
+    assert "[Step role:" not in step1_human
+
+    msgs.append(AIMessage(content="", tool_calls=[{"name": "read_file", "args": {"path": "a.py"}, "id": "c1"}]))
+    msgs.append(ToolMessage(content="def f(): return 1", tool_call_id="c1", name="read_file"))
+    step2 = router.route(_req(msgs))
+    assert "system_message" not in step2
+    assert step2["messages"][0].content == step1_human
+    assert "[Step role:" in step2["messages"][-1].content
+
+
 def test_loop_reset():
     call = {"name": "read_file", "args": {"path": "a.py"}, "id": "id"}
     msg = AIMessage(content="", tool_calls=[call])

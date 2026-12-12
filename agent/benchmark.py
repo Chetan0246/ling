@@ -16,9 +16,11 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+from langchain_core.exceptions import ModelError
 from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.messages.utils import count_tokens_approximately
 from langchain_core.tools import tool
+from langgraph.errors import GraphRecursionError
 from langgraph.types import Command
 from rich.console import Console
 from rich.panel import Panel
@@ -823,7 +825,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
-    sys.exit(asyncio.run(run_suite(args)))
+    try:
+        status = asyncio.run(run_suite(args))
+    except (ModelError, httpx.TransportError, GraphRecursionError) as exc:
+        console.print(
+            f"Benchmark interrupted ({type(exc).__name__}). No complete report was written. Check {SERVER_URL} and retry.",
+            style="red",
+            markup=False,
+        )
+        status = 1
+    sys.exit(status)
 
 
 if __name__ == "__main__":

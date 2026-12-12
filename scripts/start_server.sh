@@ -21,6 +21,23 @@ if [[ ! -x "${SERVER_BIN}" ]]; then
   exit 1
 fi
 
+# The APU shares system memory. Serialize launches even across different ports.
+# The inherited descriptor holds the lock until llama-server exits.
+if [[ "${LING_ALLOW_MULTIPLE_SERVERS:-0}" != 1 ]]; then
+  exec 9<"${ROOT_DIR}"
+  if ! flock -n 9; then
+    echo "Ling already has a server running or starting. Reuse it instead of loading another model." >&2
+    exit 0
+  fi
+  # Also catch an instance launched manually or before the lock was installed.
+  for pid in $(pgrep -u "$UID" -x llama-server || true); do
+    if [[ "/proc/$pid/exe" -ef "$SERVER_BIN" ]]; then
+      echo "Ling server PID $pid already running. Reuse it instead of loading another model." >&2
+      exit 0
+    fi
+  done
+fi
+
 # Warn if Fedora GTT limit is below 11 GiB
 if [[ -r /sys/module/ttm/parameters/pages_limit ]]; then
   CURRENT_PAGES="$(tr -d '[:space:]' < /sys/module/ttm/parameters/pages_limit)"

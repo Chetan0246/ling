@@ -1,7 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-SERVER_SCRIPT="/home/chetan/ling/scripts/start_server.sh"
+LOCAL_SERVER="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/start_server.sh"
+if [[ -n "${LING_SERVER_SCRIPT:-}" ]]; then
+  SERVER_SCRIPT="${LING_SERVER_SCRIPT}"
+elif [[ -x "$LOCAL_SERVER" ]]; then
+  SERVER_SCRIPT="$LOCAL_SERVER"
+else
+  SERVER_SCRIPT="/home/chetan/ling/scripts/start_server.sh"
+fi
 HEALTH_URL="http://127.0.0.1:8080/health"
 
 # If launched from GUI (no TTY), open a Konsole window so logs and Ctrl+C work cleanly.

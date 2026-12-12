@@ -51,6 +51,9 @@ def test_routing():
     assert relevant("playwright_browser_snapshot", {"browser"}, False, False)
     assert relevant("playwright_browser_click", {"again"}, False, True)
     assert relevant("structural_search", {"refactor"}, False, False)
+    assert relevant("git_log", {"continue"}, False, False, recent_tools={"git_status"})
+    assert not relevant("filesystem_directory_tree", {"continue"}, False, False, recent_tools={"git_status"})
+    assert relevant("structural_search", {"fix"}, False, False, has_errors=True)
 
 
 def test_local_servers_only(tmp_path):

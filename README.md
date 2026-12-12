@@ -162,10 +162,12 @@ ling --adaptive --auto
 
 ## 7. Benchmark Suite (`agent.benchmark`)
 
-Run the isolated sandbox evaluation suite:
+The launcher prevents duplicate model loads across ports to protect shared memory. Reuse a running server. If a second launch exits immediately, check the original server with `curl http://127.0.0.1:8080/health`.
+
+The edit benchmark requires Bubblewrap. Both the model-requested test and the independent rerun execute in a read-only fixture with networking isolated. Unknown task names, an entirely skipped suite and skipped explicitly requested tasks return a nonzero exit status. Run the suite with
 
 ```bash
-.venv/bin/python -m agent.benchmark --mcp-compact --output eval_results/compact_mcp_v3.json
+.venv/bin/python -m agent.benchmark --mcp-compact --output eval_results/ling-compact.json
 ```
 
 ### Ling 128K verification
@@ -174,7 +176,7 @@ Run the isolated sandbox evaluation suite:
 ling-benchmark --mcp none --adaptive --tasks builtin_inspect,builtin_edit_shell_hitl,multiturn_context_compact --output eval_results/ling128-verification.json
 ```
 
-A local Ling-3.0-tiny-Q4_K_M run with the current profile passed 3/3 tasks. The peak prompt was 12,629 tokens. Manual compaction reduced estimated history from 5,337 to 2,421 tokens and the final response recalled both values without tools. Average decode was 32.72 tokens/s across 12 calls. This small sample does not measure full-window recall. The benchmark rejects mutation attempts during inspection and limits edit-task approvals to the pricing fixture and prescribed test command. The generated fixture code runs locally, so use a trusted model and an isolated environment.
+A local Ling-3.0-tiny-Q4_K_M run with the current profile passed 3/3 tasks. The peak prompt was 12,629 tokens. Manual compaction reduced estimated history from 5,337 to 2,421 tokens and the final response recalled both values without tools. Average decode was 32.72 tokens/s across 12 calls. This small sample does not measure full-window recall. The benchmark rejects mutation attempts during inspection and limits edit-task approvals to the pricing fixture and prescribed test command. The edit task also requires a successful test after the last edit.
 
 ### Historical v3 results (LFM2.5 at 32K)
 
