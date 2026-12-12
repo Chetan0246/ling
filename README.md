@@ -97,7 +97,7 @@ ling -w /path/to/repo
 - `/plan` — toggle between `edit` and `plan (read-only)` modes while sharing the same SQLite thread
 - `/think` — toggle between `thinking` and `instant` reasoning modes mid-session
 - `/diff` — inspect `git status -s` and `git diff --stat` without spending an LLM turn
-- `/compact [focus]` — manually summarize older messages, rewrite SQLite checkpoint, and clear slot `0` KV state
+- `/compact [focus]` — manually summarize older messages and rewrite the SQLite checkpoint
 - `/context` — inspect approximate token count, live `llama-server` `/slots` KV usage, and safety thresholds
 - `/tools` — list active built-in and MCP tools with HITL gate status
 - `/threads` — list saved SQLite threads
@@ -115,7 +115,7 @@ ling -w /path/to/repo
 - **Live Per-Turn Telemetry Footer:** Every assistant turn prints wire-level `llama-server` prefill (`pp`), decode (`tg`), KV prefix reuse (`kv reuse`), and context occupancy (`ctx`) via [agent/telemetry.py](agent/telemetry.py).
 - **Anti-Context-Rot 128K Protection:** Even with `131,072` native server context, long unpruned sessions degrade attention, so protection triggers early:
   1. `ContextEditingMiddleware` (`ClearToolUsesEdit`) prunes older `ToolMessage` payloads at `36,000` tokens (`clear_at_least=8000`, `keep=6`) with zero extra LLM calls.
-  2. `SummarizationMiddleware` compacts older turns in SQLite at `64,000` tokens (keeping `12,000` tokens) using a dedicated `summary_llm` capped at `max_tokens=2048` and `512` thinking tokens (`LING_SUMMARY_THINKING_BUDGET=512`), normalizing Unicode hyphens to ASCII. `/reset` and `/compact` also clear slot `0` via `/slots/0?action=erase`.
+  2. `SummarizationMiddleware` compacts older turns in SQLite at `64,000` tokens (keeping `12,000` tokens) using a dedicated `summary_llm` capped at `max_tokens=2048` and `512` thinking tokens (`LING_SUMMARY_THINKING_BUDGET=512`), normalizing Unicode hyphens to ASCII.
 
 ## 7. Benchmark Suite (`agent.benchmark`)
 

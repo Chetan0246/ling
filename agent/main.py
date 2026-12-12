@@ -132,7 +132,7 @@ def check_server_health(server_url: str = SERVER_URL) -> bool:
 
 
 def fetch_slot_tokens(server_url: str = SERVER_URL, slot_id: int = 0) -> tuple[int, int] | None:
-    """Return (n_past_or_cached_tokens, n_ctx) for slot_id from llama-server /slots."""
+    """Return (slot_tokens, n_ctx) for slot_id from llama-server /slots."""
     slots_url = f"{server_url.rstrip('/')}/slots"
     try:
         resp = httpx.get(slots_url, timeout=0.4)
@@ -147,22 +147,13 @@ def fetch_slot_tokens(server_url: str = SERVER_URL, slot_id: int = 0) -> tuple[i
         if isinstance(slot, dict) and int(slot.get("id", -1)) == slot_id:
             n_ctx = int(slot.get("n_ctx", CONTEXT_WINDOW_TOKENS) or CONTEXT_WINDOW_TOKENS)
             next_tok = slot.get("next_token")
+            n_past = 0
             if isinstance(next_tok, list) and next_tok and isinstance(next_tok[0], dict):
                 n_past = int(next_tok[0].get("n_past", 0) or 0)
-            else:
-                n_past = int(slot.get("n_past", 0) or 0)
+            if not n_past:
+                n_past = int(slot.get("n_prompt_tokens", 0) or slot.get("n_past", 0) or 0)
             return n_past, n_ctx
     return None
-
-
-def erase_kv_slot(server_url: str = SERVER_URL, slot_id: int = 0) -> bool:
-    """Clear llama-server KV cache for slot_id so fresh/compacted sessions start clean."""
-    erase_url = f"{server_url.rstrip('/')}/slots/{slot_id}?action=erase"
-    try:
-        resp = httpx.post(erase_url, timeout=0.8)
-        return resp.status_code == 200
-    except httpx.HTTPError:
-        return False
 
 
 class LoopGuardMiddleware(AgentMiddleware):
@@ -1034,7 +1025,6 @@ async def compact_thread(
     )
 
     after_tokens = count_tokens_approximately(new_messages)
-    erase_kv_slot(SERVER_URL)
     console.print(
         Panel(
             f"{summary_text}\n\n"
@@ -1383,7 +1373,6 @@ async def async_main(argv: list[str] | None = None) -> None:
                         if lower == "/reset":
                             thread_id = uuid.uuid4().hex[:8]
                             config = {"configurable": {"thread_id": thread_id}}
-                            erase_kv_slot(SERVER_URL)
                             console.print(f"[dim]Started new thread: {thread_id}[/dim]")
                             continue
                         if lower == "/threads":
