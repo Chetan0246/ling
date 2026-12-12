@@ -236,11 +236,38 @@ class Policy(AgentMiddleware):
             )
         return None
 
+    def _normalize(self, request):
+        call = request.tool_call
+        name = str(call.get("name", ""))
+        args = call.get("args")
+        if not name.startswith(("git_", "filesystem_")) or not isinstance(args, dict):
+            return request
+        updated = dict(args)
+        changed = False
+        for key in ("repo_path", "path", "directory", "source", "destination"):
+            val = updated.get(key)
+            if isinstance(val, str) and not Path(val).is_absolute():
+                updated[key] = str(_resolve_path(val))
+                changed = True
+        if isinstance(updated.get("paths"), list):
+            new_paths = [
+                str(_resolve_path(p)) if isinstance(p, str) and not Path(p).is_absolute() else p
+                for p in updated["paths"]
+            ]
+            if new_paths != updated["paths"]:
+                updated["paths"] = new_paths
+                changed = True
+        return request.override(tool_call={**call, "args": updated}) if changed else request
+
     async def awrap_tool_call(self, request, handler):
-        return self.blocked(request) or await handler(request)
+        if denied := self.blocked(request):
+            return denied
+        return await handler(self._normalize(request))
 
     def wrap_tool_call(self, request, handler):
-        return self.blocked(request) or handler(request)
+        if denied := self.blocked(request):
+            return denied
+        return handler(self._normalize(request))
 
 
 def budget(prompt):

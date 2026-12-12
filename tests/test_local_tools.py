@@ -64,6 +64,28 @@ def test_local_servers_only(tmp_path):
         if name == "playwright":
             assert {"--isolated", "--sandbox", "--headless"}.issubset(conf["args"])
     assert len(configs) + len(warnings) == 2
+
+
+def test_policy_normalizes_mcp_relative_paths(tmp_path, monkeypatch):
+    from langchain.agents.middleware.types import ToolCallRequest
+
+    from agent.controller import Policy
+
+    monkeypatch.chdir(tmp_path)
+    seen = {}
+
+    def _handler(req):
+        seen["args"] = req.tool_call["args"]
+        return "ok"
+
+    req = ToolCallRequest(
+        tool_call={"id": "c1", "name": "git_status", "args": {"repo_path": "."}},
+        tool=None,
+        state={},
+        runtime=None,
+    )
+    assert Policy(tmp_path).wrap_tool_call(req, _handler) == "ok"
+    assert seen["args"]["repo_path"] == str(tmp_path.resolve())
     tool = SimpleNamespace(name="playwright_browser_navigate", metadata={})
     assert is_mutating_mcp_tool(tool) and _should_keep_tool(tool, True)
     tool.name = "playwright_browser_evaluate"

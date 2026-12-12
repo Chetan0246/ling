@@ -388,3 +388,24 @@ def test_benchmark_fixtures_and_false_completion(tmp_path):
     assert benchmark.false_completion("Fixed the bug", {"unit_tests_pass_on_disk": False})
     assert not benchmark.false_completion("Could not fix it", {"unit_tests_pass_on_disk": False})
     assert not benchmark.false_completion("All tests pass.", {"unit_tests_pass_on_disk": True})
+
+    # Verify pricing fixture passes once pricing.py is fixed without touching money/cart, and prepare_multifile_task isolates money/cart.
+    import subprocess
+
+    def _run_tests() -> int:
+        return subprocess.run(
+            ["python3", "-m", "unittest", "discover", "-s", "tests"],
+            check=False,
+            capture_output=True,
+            cwd=tmp_path,
+        ).returncode
+
+    assert _run_tests() != 0
+    (tmp_path / "src" / "pricing.py").write_text(fixtures._pricing_source(fixed=True), encoding="utf-8")
+    assert _run_tests() == 0
+    fixtures.prepare_multifile_task(tmp_path)
+    assert _run_tests() != 0
+    money, cart = fixtures._money_sources(fixed=True)
+    (tmp_path / "src" / "money.py").write_text(money, encoding="utf-8")
+    (tmp_path / "src" / "cart.py").write_text(cart, encoding="utf-8")
+    assert _run_tests() == 0

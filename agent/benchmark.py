@@ -182,12 +182,16 @@ async def _run_benchmark_turn(
                             text = _extract_text(msg.content).strip()
                             if text:
                                 final_text = text
+                    if aborted:
+                        break
+                if aborted:
+                    break
         except (GraphRecursionError, ModelError, httpx.TransportError) as exc:
             # One stuck task must not cancel the whole suite or lose earlier results.
             aborted = type(exc).__name__
             break
 
-        if not pending_interrupts:
+        if aborted or not pending_interrupts:
             break
 
         decisions: list[dict[str, Any]] = []
@@ -372,6 +376,8 @@ async def run_suite(args: argparse.Namespace) -> int:
                         check=True,
                         capture_output=True,
                     )
+                    await asyncio.to_thread(fixtures.prepare_multifile_task, sandbox)
+                    project.refresh()
                     reply, snap, calls = await _run_benchmark_turn(
                         agent,
                         collector,
@@ -636,6 +642,8 @@ async def run_suite(args: argparse.Namespace) -> int:
                         check=True,
                         capture_output=True,
                     )
+                    await asyncio.to_thread(fixtures.prepare_multifile_task, sandbox)
+                    project.refresh()
                     reply, snap, calls = await _run_benchmark_turn(
                         agent,
                         collector,
