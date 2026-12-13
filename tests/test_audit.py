@@ -211,3 +211,35 @@ def test_loop_guard_skips_hitl_after_rejection_and_halts(tmp_path, monkeypatch):
             assert prompt_mock.await_count == 2
 
     asyncio.run(run())
+
+
+def test_noop_edit_auto_rejected_and_not_reset_by_other_file_update(tmp_path, monkeypatch):
+    from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+
+    monkeypatch.chdir(tmp_path)
+    prompt_mock = AsyncMock(side_effect=AssertionError("should not prompt user"))
+    monkeypatch.setattr(main, "_ainput", prompt_mock)
+
+    actions = [
+        {"action_requests": [{"name": "edit_file", "args": {"path": "cli.py", "old_text": "a", "new_text": "a"}}]},
+        {"action_requests": [{"name": "write_file", "args": {"content": "x = 1"}}]},
+    ]
+    decisions = asyncio.run(main._prompt_for_decisions(actions, tmp_path))
+    assert decisions[0]["type"] == "reject"
+    assert "must differ" in decisions[0]["message"]
+    assert decisions[1]["type"] == "reject"
+    assert "Missing 'path'" in decisions[1]["message"]
+
+    guard = main.LoopGuardMiddleware()
+    cli_call = {"name": "edit_file", "args": {"path": "cli.py", "old_text": "a", "new_text": "a"}, "id": "c1"}
+    cli_call2 = {"name": "edit_file", "args": {"path": "cli.py", "old_text": "a", "new_text": "a"}, "id": "c2"}
+    store_call = {"name": "edit_file", "args": {"path": "store.py", "old_text": "x", "new_text": "y"}, "id": "s1"}
+    messages = [
+        HumanMessage(content="fix"),
+        AIMessage(content="", tool_calls=[cli_call]),
+        ToolMessage(content="Error: old_text and new_text are identical. in cli.py", tool_call_id="c1", name="edit_file"),
+        AIMessage(content="", tool_calls=[store_call]),
+        ToolMessage(content="Updated store.py (1 replacement, matched via exact).", tool_call_id="s1", name="edit_file"),
+        AIMessage(content="", tool_calls=[cli_call2]),
+    ]
+    assert guard.after_model({"messages": messages}, None) is not None

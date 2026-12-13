@@ -92,6 +92,10 @@ _SHELL_FILE_EDIT_PATTERNS = (
     re.compile(r"(?:^|[;&|]\s*)tee\b(?:\s+-[a-zA-Z]+)*\s+\S+"),
     re.compile(r"(?:^|[;&|]\s*)sed\s+(?:-\w+\s+)*-i\b"),
     re.compile(r"<<\s*['\"]?[A-Za-z_][A-Za-z0-9_]*['\"]?"),
+    re.compile(
+        r"(?:^|[;&|]\s*)python(?:\d+(?:\.\d+)?)?\s+-c\b[\s\S]*"
+        r"(?:\bopen\s*\([^)]*,\s*['\"][wax+]|\.\s*write_(?:text|bytes)\s*\()"
+    ),
 )
 
 
@@ -629,6 +633,11 @@ def read_file(path: str, start_line: int = 1, end_line: int = 200) -> str:
 @tool
 def write_file(path: str, content: str) -> str:
     """Create or overwrite a UTF-8 text file, creating parent directories if needed."""
+    if not _clean_path(path):
+        return (
+            "Error: Missing 'path' argument. Put 'path' before 'content' and keep each write_file under ~120 lines "
+            "(extend large files with edit_file)."
+        )
     target = _resolve_path(path)
     if target.exists() and target.is_dir():
         return f"Error: {path} is a directory, not a file."
@@ -648,6 +657,8 @@ def write_file(path: str, content: str) -> str:
 @tool
 def edit_file(path: str, old_text: str, new_text: str) -> str:
     """Replace an exact (or whitespace/indent-normalized) unique occurrence of old_text with new_text in a UTF-8 file."""
+    if not _clean_path(path):
+        return "Error: Missing 'path' argument."
     if not old_text:
         return "Error: old_text must not be empty."
 

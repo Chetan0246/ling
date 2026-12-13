@@ -216,8 +216,13 @@ class TestAgentTools(unittest.TestCase):
             "mkdir -p pkg && cat > pkg/__init__.py << 'EOF'\n__version__ = '0.1'\nEOF",
             "sed -i 's/a/b/' app.py",
             "echo x | tee out.txt",
+            "python3 -c \"open('foo.py', 'w').write('x=1')\"",
+            "python3 -c \"from pathlib import Path; Path('foo.py').write_text('x=1')\"",
         ):
             self.assertIn("use write_file or edit_file", run_shell.invoke({"command": command}), command)
+        self.assertIn("exit_code=0", run_shell.invoke({"command": "python3 -c \"print('read-only')\""}))
+        self.assertIn("Missing 'path'", write_file.invoke({"path": "", "content": "x = 1"}))
+        self.assertIn("Missing 'path'", edit_file.invoke({"path": "  ", "old_text": "a", "new_text": "b"}))
 
 
 if __name__ == "__main__":

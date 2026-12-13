@@ -137,6 +137,18 @@ class TestAgentCore(unittest.TestCase):
             Console(file=buf, width=140, color_system=None).print(panel)
             self.assertIn("OUTSIDE WORKSPACE", buf.getvalue())
 
+            target = ws / "demo.py"
+            target.write_text("x = 1\n", encoding="utf-8")
+            noop_panel = _build_file_approval_panel(
+                "edit_file",
+                {"path": str(target), "old_text": "x = 1", "new_text": "x = 1"},
+                workspace_dir=ws,
+            )
+            noop_buf = io.StringIO()
+            Console(file=noop_buf, width=140, color_system=None).print(noop_panel)
+            self.assertIn("old_text and new_text are identical", noop_buf.getvalue())
+            self.assertNotIn("matched 1 times", noop_buf.getvalue())
+
     def test_plan_mode_excludes_gated_tools_and_shares_state(self) -> None:
         args = parse_args(["--plan", "--mcp-full", "-w", "/tmp"])
         self.assertTrue(args.plan)
