@@ -32,6 +32,7 @@ from langchain.agents.middleware import (
     ModelCallLimitMiddleware,
     SummarizationMiddleware,
     ToolCallRequest,
+    hook_config,
 )
 from langchain_core.exceptions import ModelError
 from langchain_core.messages import (
@@ -187,9 +188,9 @@ def fetch_slot_tokens(server_url: str = SERVER_URL, slot_id: int = 0) -> tuple[i
 
 
 class LoopGuardMiddleware(AgentMiddleware):
-    """Detect repeated calls since the last user message or successful edit."""
+    """Detect repeated or rejected calls before HITL prompts and stop runaway loops."""
 
-    def __init__(self, max_repeats: int = LOOP_GUARD_MAX_REPEATS, window: int = 8) -> None:
+    def __init__(self, max_repeats: int = LOOP_GUARD_MAX_REPEATS, window: int = 24) -> None:
         self.max_repeats = max(1, max_repeats)
         self.window = max(2, window)
 
@@ -201,38 +202,146 @@ class LoopGuardMiddleware(AgentMiddleware):
             serialized = str(args)
         return name, serialized
 
-    def _check_repeat(self, request: ToolCallRequest) -> ToolMessage | None:
-        tool_call = request.tool_call
-        name = str(tool_call.get("name", ""))
-        target_sig = self._signature(name, tool_call.get("args"))
-        messages = (
-            request.state.get("messages", [])
-            if isinstance(request.state, dict)
-            else getattr(request.state, "messages", [])
-        )
+    @staticmethod
+    def _turn_start_index(messages: list[Any]) -> int:
         start = 0
         for i, m in enumerate(messages):
             if isinstance(m, HumanMessage) or (
                 isinstance(m, ToolMessage) and str(m.content).startswith(("Updated ", "Wrote "))
             ):
                 start = i + 1
-        prior_ai_msgs = [msg for msg in messages[start:-1] if isinstance(msg, AIMessage)][-self.window :]
+        return start
+
+    def _check_call(
+        self,
+        name: str,
+        args: Any,
+        call_id: str,
+        messages: list[Any],
+        ai_index: int,
+    ) -> ToolMessage | None:
+        target_sig = self._signature(name, args)
+        start = self._turn_start_index(messages[:ai_index])
+        prior_slice = messages[start:ai_index]
+        tool_results = {
+            str(getattr(m, "tool_call_id", "")): str(m.content)
+            for m in prior_slice
+            if isinstance(m, ToolMessage)
+        }
+        prior_ai_msgs = [msg for msg in prior_slice if isinstance(msg, AIMessage)][-self.window :]
         prior_repeats = 0
+        prior_rejected = 0
         for msg in prior_ai_msgs:
             for tc in getattr(msg, "tool_calls", []) or []:
                 if self._signature(str(tc.get("name", "")), tc.get("args")) == target_sig:
                     prior_repeats += 1
+                    res_text = tool_results.get(str(tc.get("id", "")), "")
+                    if res_text.startswith(("User rejected", "Rejected by benchmark")):
+                        prior_rejected += 1
+        if prior_rejected >= 1:
+            return ToolMessage(
+                content=(
+                    f"LoopGuard: Blocked repeated call to '{name}' after prior user rejection. "
+                    "Do not retry rejected actions; use another tool or report status."
+                ),
+                tool_call_id=call_id,
+                name=name,
+            )
         if prior_repeats >= self.max_repeats:
+            hint = (
+                " Use write_file or edit_file instead of run_shell for file changes."
+                if name == "run_shell"
+                else ""
+            )
             return ToolMessage(
                 content=(
                     f"LoopGuard: Blocked repeated identical call to '{name}' "
                     f"({prior_repeats} prior identical calls in recent turns). "
-                    "Inspect earlier tool outputs/errors and change arguments or strategy."
+                    f"Inspect earlier tool outputs/errors and change arguments or strategy.{hint}"
                 ),
-                tool_call_id=str(tool_call.get("id", "")),
+                tool_call_id=call_id,
                 name=name,
             )
         return None
+
+    def _check_repeat(self, request: ToolCallRequest) -> ToolMessage | None:
+        tool_call = request.tool_call
+        name = str(tool_call.get("name", ""))
+        call_id = str(tool_call.get("id", ""))
+        messages = list(
+            request.state.get("messages", [])
+            if isinstance(request.state, dict)
+            else getattr(request.state, "messages", [])
+        )
+        ai_index = len(messages) - 1
+        for i in reversed(range(len(messages))):
+            msg = messages[i]
+            if isinstance(msg, AIMessage) and any(
+                str(tc.get("id", "")) == call_id for tc in (getattr(msg, "tool_calls", []) or [])
+            ):
+                ai_index = i
+                break
+        return self._check_call(name, tool_call.get("args"), call_id, messages, ai_index)
+
+    def _consecutive_loop_blocks(self, messages: list[Any], ai_index: int) -> int:
+        start = self._turn_start_index(messages[:ai_index])
+        blocks = 0
+        for msg in reversed(messages[start:ai_index]):
+            if isinstance(msg, ToolMessage):
+                if str(msg.content).startswith("LoopGuard:"):
+                    blocks += 1
+                else:
+                    break
+        return blocks
+
+    def _guard_after_model(self, state: Any) -> dict[str, Any] | None:
+        messages = list(state.get("messages", []) if isinstance(state, dict) else getattr(state, "messages", []))
+        if not messages:
+            return None
+        ai_index = next(
+            (i for i in reversed(range(len(messages))) if isinstance(messages[i], AIMessage)),
+            None,
+        )
+        if ai_index is None:
+            return None
+        last_ai = messages[ai_index]
+        tool_calls = getattr(last_ai, "tool_calls", None) or []
+        if not tool_calls:
+            return None
+        blocked: list[ToolMessage] = []
+        for tc in tool_calls:
+            msg = self._check_call(
+                str(tc.get("name", "")),
+                tc.get("args"),
+                str(tc.get("id", "")),
+                messages,
+                ai_index,
+            )
+            if msg is None:
+                return None
+            blocked.append(msg)
+        if self._consecutive_loop_blocks(messages, ai_index) >= 2:
+            return {
+                "messages": [
+                    *blocked,
+                    AIMessage(
+                        content=(
+                            "Stopped repeated identical tool-call loop after multiple LoopGuard blocks. "
+                            "Review the output above or adjust your prompt."
+                        )
+                    ),
+                ],
+                "jump_to": "end",
+            }
+        return {"messages": blocked, "jump_to": "model"}
+
+    @hook_config(can_jump_to=["model", "end"])
+    def after_model(self, state: Any, runtime: Any) -> dict[str, Any] | None:
+        return self._guard_after_model(state)
+
+    @hook_config(can_jump_to=["model", "end"])
+    async def aafter_model(self, state: Any, runtime: Any) -> dict[str, Any] | None:
+        return self._guard_after_model(state)
 
     def wrap_tool_call(
         self,
@@ -533,18 +642,19 @@ def build_agent_session(
         summarization,
         context_editing,
         Policy(project.root if project else Path.cwd()),
-        loop_guard,
         call_limit,
     ]
     if project:
         base_middleware.append(Router(project, adaptive))
 
+    # LangChain runs after_model hooks in reverse order, so placing loop_guard last lets it block
+    # repeated or rejected calls before HumanInTheLoopMiddleware prompts the user again.
     edit_agent = create_agent(
         model=llm,
         tools=all_tools,
         system_prompt=system_prompt,
         checkpointer=shared_checkpointer,
-        middleware=[*base_middleware, hitl],
+        middleware=[*base_middleware, hitl, loop_guard],
         state_schema=LingState,
     )
 
@@ -554,7 +664,7 @@ def build_agent_session(
         tools=read_only_tools,
         system_prompt=system_prompt + PLAN_MODE_PROMPT_SUFFIX,
         checkpointer=shared_checkpointer,
-        middleware=base_middleware,
+        middleware=[*base_middleware, loop_guard],
         state_schema=LingState,
     )
     return edit_agent, plan_agent, summary_llm, sorted(gated_set)

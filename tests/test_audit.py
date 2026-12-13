@@ -162,3 +162,52 @@ def test_real_graph_approval_resume_and_undo(tmp_path, monkeypatch):
             journal.reset(token)
 
     asyncio.run(run())
+
+
+def test_loop_guard_skips_hitl_after_rejection_and_halts(tmp_path, monkeypatch):
+    """Repeated or rejected calls must be blocked before HITL prompts the user again."""
+    import json
+
+    import httpx
+
+    monkeypatch.chdir(tmp_path)
+    prompt_mock = AsyncMock(side_effect=["reject", ""])
+    monkeypatch.setattr(main, "_ainput", prompt_mock)
+
+    def _chunk(idx: int):
+        tool_call = {
+            "index": 0,
+            "id": f"call_{idx}",
+            "type": "function",
+            "function": {"name": "run_shell", "arguments": json.dumps({"command": "echo hi"})},
+        }
+        return {
+            "id": "test",
+            "model": "fixture",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "choices": [
+                {"index": 0, "delta": {"role": "assistant", "tool_calls": [tool_call]}, "finish_reason": "tool_calls"}
+            ],
+        }
+
+    counter = {"n": 0}
+
+    def respond(request):
+        counter["n"] += 1
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            text="data: " + json.dumps(_chunk(counter["n"])) + "\n\ndata: [DONE]\n\n",
+        )
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            agent, *_ = main.build_agent_session(http_async_client=client)
+            cfg = {"configurable": {"thread_id": "loop-hitl-test"}}
+            await main.run_turn(agent, "Run echo hi", cfg, workspace_dir=tmp_path)
+            state = await agent.aget_state(cfg)
+            assert "Stopped repeated identical tool-call loop" in str(state.values["messages"][-1].content)
+            assert prompt_mock.await_count == 2
+
+    asyncio.run(run())

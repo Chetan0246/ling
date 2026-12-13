@@ -87,6 +87,12 @@ _DANGEROUS_SHELL_PATTERNS = (
     re.compile(r":\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:"),
     re.compile(r"\b(?:shutdown|reboot|poweroff)\b|\binit\s+0\b"),
 )
+_SHELL_FILE_EDIT_PATTERNS = (
+    re.compile(r"(?:^|[;&|]\s*)cat\b[^;\n]*(?:>{1,2}|<<)"),
+    re.compile(r"(?:^|[;&|]\s*)tee\b(?:\s+-[a-zA-Z]+)*\s+\S+"),
+    re.compile(r"(?:^|[;&|]\s*)sed\s+(?:-\w+\s+)*-i\b"),
+    re.compile(r"<<\s*['\"]?[A-Za-z_][A-Za-z0-9_]*['\"]?"),
+)
 
 
 def _clean_path(raw_path: str) -> str:
@@ -680,6 +686,12 @@ def run_shell(command: str) -> str:
         for pattern in _DANGEROUS_SHELL_PATTERNS:
             if pattern.search(command):
                 return "Error: Blocked destructive shell command (set LING_ALLOW_UNSAFE_SHELL=1 to override)."
+    for pattern in _SHELL_FILE_EDIT_PATTERNS:
+        if pattern.search(command):
+            return (
+                "Error: Do not use run_shell to create or edit files — "
+                "use write_file or edit_file instead (write_file creates parent directories automatically)."
+            )
     try:
         proc = subprocess.run(
             command,

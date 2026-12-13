@@ -211,6 +211,14 @@ class TestAgentTools(unittest.TestCase):
             )
             self.assertIn("must not start with '-'", result)
 
+    def test_shell_file_write_commands_are_redirected(self) -> None:
+        for command in (
+            "mkdir -p pkg && cat > pkg/__init__.py << 'EOF'\n__version__ = '0.1'\nEOF",
+            "sed -i 's/a/b/' app.py",
+            "echo x | tee out.txt",
+        ):
+            self.assertIn("use write_file or edit_file", run_shell.invoke({"command": command}), command)
+
 
 if __name__ == "__main__":
     unittest.main()
